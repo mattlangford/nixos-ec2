@@ -7,6 +7,13 @@
 
   networking.hostName = "minimal";
 
+  # AWS settings for the ec2 tool (reads config.ec2Host).
+  ec2Host = {
+    project = "minimal";
+    region = "us-east-2";
+    instanceType = "t3.micro";
+  };
+
   boot.loader.grub = {
     efiSupport = true;
     efiInstallAsRemovable = true;

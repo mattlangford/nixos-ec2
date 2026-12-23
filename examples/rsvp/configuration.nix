@@ -1,4 +1,4 @@
-{ modulesPath, ... }:
+{ modulesPath, pkgs, ... }:
 {
   imports = [
     (modulesPath + "/profiles/qemu-guest.nix")
@@ -6,6 +6,14 @@
   ];
 
   networking.hostName = "rsvp";
+
+  # AWS settings for the ec2 tool (reads config.ec2Host).
+  ec2Host = {
+    project = "rsvp";
+    region = "us-east-2";
+    instanceType = "t3.small";
+    diskSizeGB = 20;
+  };
 
   boot.loader.grub = {
     efiSupport = true;
@@ -18,27 +26,44 @@
     "ssh-ed25519 AAAA...REPLACE-ME you@example.com"
   ];
 
-  # --- The database is just part of the machine ---------------------------
-  # nixos-anywhere installs this config and Postgres creates the database and
-  # role on first boot, so `ec2 up` brings the whole thing up at once.
+  # --- Postgres: the database is just part of the machine ------------------
   services.postgresql = {
     enable = true;
     ensureDatabases = [ "rsvp" ];
     ensureUsers = [
       { name = "rsvp"; ensureDBOwnership = true; }
     ];
+    # Demo only: trust local connections so the API needs no password.
+    authentication = ''
+      local all all trust
+      host  all all 127.0.0.1/32 trust
+      host  all all ::1/128 trust
+    '';
   };
 
-  # Put your app here as a NixOS service / systemd unit, e.g.:
-  #   systemd.services.rsvp = {
-  #     wantedBy = [ "multi-user.target" ];
-  #     serviceConfig.EnvironmentFile = "/run/secrets/rsvp.env";
-  #     script = "${pkgs.my-rsvp-app}/bin/rsvp";
-  #   };
+  # --- The app: a tiny Python API, backed by Postgres ----------------------
+  systemd.services.rsvp-api = {
+    wantedBy = [ "multi-user.target" ];
+    after = [ "postgresql.service" ];
+    requires = [ "postgresql.service" ];
+    serviceConfig = {
+      ExecStart = "${pkgs.python3.withPackages (ps: [ ps.psycopg2 ])}/bin/python ${./api.py}";
+      DynamicUser = true;
+      Restart = "on-failure";
+    };
+  };
 
-  services.nginx.enable = true;
-  services.nginx.virtualHosts."_" = {
-    locations."/".return = "200 'RSVP server is up';";
+  # --- nginx serves the static site and proxies /api/ to the service -------
+  # `./www` is a store path: these files ship as part of the NixOS config and
+  # are swapped in on every `ec2 deploy`.
+  services.nginx = {
+    enable = true;
+    virtualHosts."_" = {
+      root = ./www;
+      locations."/api/".proxyPass = "http://127.0.0.1:8000";
+      locations."/api/".recommendedProxySettings = true;
+      locations."/".tryFiles = "$uri $uri/ /index.html";
+    };
   };
 
   networking.firewall.allowedTCPPorts = [ 22 80 443 ];

@@ -1,18 +1,40 @@
 # Examples
 
-Two self-contained flakes that show what `ec2` expects from a project:
+Two flakes that show the expected shape of an `ec2` project:
 
 - [`minimal/`](./minimal) — the smallest useful NixOS box (nginx + SSH).
-- [`rsvp/`](./rsvp) — a temporary RSVP site with Postgres and a 1-day TTL.
+- [`rsvp/`](./rsvp) — an RSVP site with Postgres, a tiny Python API and static
+  `www/` assets.
 
-Each one is just:
+Each one is:
 
 1. a `flake.nix` exposing `nixosConfigurations.<host>` (with
-   [disko](https://github.com/nix-community/disko) for partitioning), and
-2. a `.ec2.nix` with the AWS-specific bits.
+   [disko](https://github.com/nix-community/disko) for partitioning) that
+   imports `nixosModules.ec2`, and
+2. AWS settings in `configuration.nix`:
 
-`ec2` reads the architecture and firewall ports from the flake and the rest from
-`.ec2.nix`, so nothing here is tool-specific.
+   ```nix
+   ec2Host = {
+     project = "rsvp";
+     region = "us-east-2";
+     instanceType = "t3.small";
+   };
+   ```
+
+`ec2` reads the architecture and firewall ports from the evaluated NixOS config
+(the same config that builds the machine), and the AWS settings from
+`config.ec2Host`.
+
+The examples reference this repo with a `path:../..` input; a real project would
+use `github:<you>/nixos-ec2`.
+
+## A note on tiny instances
+
+`minimal/` sets `instanceType = "t3.micro"`, which is too small to load the
+NixOS installer's initrd on its own. `ec2` provisions at `t3.small` (2 GiB) for
+the install and then resizes the running box down to `t3.micro`, so the example
+installs fine and still runs cheap. Override the install size with
+`ec2Host.provisioningInstanceType` or `--provisioning-instance-type` if needed.
 
 ## Try one (no AWS account needed)
 
@@ -43,7 +65,7 @@ Or, in a real project, reference the tool by URL instead of a local path:
 nix run github:mattlangford/nixos-ec2#ec2 -- up
 ```
 
-and add it as a flake input if you want `ec2` in the devShell (see the main
+and import the module / add it to the devShell (see the main
 [README](../README.md#using-it-from-another-flake-project)).
 
 ## Before you use one

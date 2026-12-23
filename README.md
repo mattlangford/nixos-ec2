@@ -9,12 +9,29 @@ ec2 ssh       # log in
 ec2 destroy   # terminate it
 ```
 
-The `ec2` binary works in **any** flake that exposes a
-`nixosConfigurations.<host>`. It reads the host's architecture and
-security-group ports straight from the flake
-(`nixpkgs.hostPlatform`, `networking.firewall.allowed{TCP,UDP}Ports`), so the
-AWS resources always match what the NixOS config actually needs. A tiny
-`.ec2.nix` file supplies the AWS-specific bits (region, instance type, TTL…).
+The `ec2` binary works with any flake that exposes a
+`nixosConfigurations.<host>` **that can boot on EC2** — i.e. a disk layout from
+[disko](https://github.com/nix-community/disko) and a bootloader that installs
+removable (`boot.loader.grub.efiInstallAsRemovable = true`). It reads the
+machine's architecture, firewall ports and AWS settings straight from the
+evaluated NixOS config (`nixpkgs.hostPlatform`,
+`networking.firewall.allowed{TCP,UDP}Ports`, and the `ec2Host` options from
+[`module.nix`](./module.nix)) — so the AWS resources always match what the
+config declares. The base image is Amazon Linux 2023, so the pre-install login
+user is `ec2-user`.
+
+Import the module and set the options you care about; that is the whole config:
+
+```nix
+# configuration.nix
+{
+  ec2Host = {
+    project = "rsvp";
+    region = "us-east-2";
+    instanceType = "t3.small";
+  };
+}
+```
 
 Everything a VM is — users, nginx, Postgres, your app — is already declared in
 the NixOS config, so "it all comes up right" is just a matter of installing the
@@ -45,22 +62,24 @@ nix run .            # the default app is ec2
 
 ## Using it from another flake project
 
-Say you have a flake for a temporary RSVP site with a Postgres database. The
-flake already declares the machine:
+Add the tool as an input and import its module:
 
 ```nix
 # flake.nix
 {
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-  inputs.disko.url = "github:nix-community/disko";
-  inputs.disko.inputs.nixpkgs.follows = "nixpkgs";
-  outputs = { nixpkgs, disko, ... }: {
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    disko = { url = "github:nix-community/disko"; inputs.nixpkgs.follows = "nixpkgs"; };
+    ec2.url = "github:mattlangford/nixos-ec2";
+  };
+
+  outputs = { nixpkgs, disko, ec2, ... }: {
     nixosConfigurations.rsvp = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
         disko.nixosModules.disko
+        ec2.nixosModules.ec2          # <- provides the `ec2Host` options
         ./configuration.nix
-        ./disk-config.nix
         ./hardware-configuration.nix
       ];
     };
@@ -69,8 +88,15 @@ flake already declares the machine:
 ```
 
 ```nix
-# configuration.nix (excerpt): the database is just part of the machine
+# configuration.nix — the database and the AWS settings live together
 {
+  ec2Host = {
+    project = "rsvp";
+    region = "us-east-2";
+    instanceType = "t3.small";
+    diskSizeGB = 20;
+  };
+
   services.postgresql.enable = true;
   services.postgresql.ensureDatabases = [ "rsvp" ];
   services.postgresql.ensureUsers = [ { name = "rsvp"; ensureDBOwnership = true; } ];
@@ -85,65 +111,37 @@ flake already declares the machine:
 }
 ```
 
-Add one file and point `ec2` at the flake:
-
-```nix
-# .ec2.nix
-{
-  project = "rsvp";
-  host = "rsvp";          # nixosConfigurations.rsvp
-  region = "us-east-2";
-  instanceType = "t3.small";
-  diskSizeGB = 20;
-  ttl = "1d";             # auto-destroy after a day (see `ec2 gc`)
-}
-```
-
-Then either run it straight from this repo:
-
-```sh
-nix run github:mattlangford/nixos-ec2#ec2 -- up      # create + install
-nix run github:mattlangford/nixos-ec2#ec2 -- host    # -> ec2-...compute.amazonaws.com
-```
-
-or add it as an input so `ec2` is in the project's devShell:
+Because the tool is already an input, put it in the devShell too:
 
 ```nix
 {
-  inputs.ec2.url = "github:mattlangford/nixos-ec2";
-  outputs = { self, nixpkgs, ec2, ... }: {
-    devShells.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.mkShell {
+  devShells.x86_64-linux.default =
+    nixpkgs.legacyPackages.x86_64-linux.mkShell {
       packages = [ ec2.packages.x86_64-linux.ec2 ];
     };
-  };
 }
 ```
 
 ```sh
 nix develop
 ec2 up        # nixos-anywhere installs the config; Postgres comes up on boot
+ec2 host      # -> ec2-...compute.amazonaws.com
 ec2 deploy    # push config edits later
 ec2 destroy -y
 ```
 
-`ec2` reads `.ec2.nix` and the flake in the **current directory**, so the same
-binary serves every project.
-
-Runnable starting points live in [`examples/`](./examples): [`minimal/`](./examples/minimal)
-(nginx + SSH) and [`rsvp/`](./examples/rsvp) (Postgres, 1-day TTL).
-
-### Temporary instances
-
-Set a `--ttl` (or `ttl` in `.ec2.nix`) and `ec2 up` tags the instance with a
-`DestroyAfter` timestamp:
+Or skip the flake input and run it straight from GitHub:
 
 ```sh
-ec2 up --ttl 8h        # gone after 8 hours
-ec2 gc                 # terminate everything for this project past its TTL
+nix run github:mattlangford/nixos-ec2#ec2 -- up
 ```
 
-Run `ec2 gc` from cron/CI to sweep expired boxes across all projects.
-`ec2 list` shows what this project currently has running.
+`ec2` evaluates the flake in the **current directory**, so the same binary
+serves every project. A flake that doesn't import the module still works, using
+the built-in defaults (override per run with `--instance-type`, `--region`, …).
+
+Runnable starting points live in [`examples/`](./examples): [`minimal/`](./examples/minimal)
+(nginx + SSH) and [`rsvp/`](./examples/rsvp) (Postgres + static assets).
 
 ## Commands
 
@@ -157,56 +155,88 @@ Run `ec2 gc` from cron/CI to sweep expired boxes across all projects.
 | `ssh` | SSH to root on the box. |
 | `host` / `host --ip` | Print the public DNS name / IP. |
 | `status` / `list` | Show one instance / all instances for this project. |
-| `destroy` | Terminate; `--all` also deletes the SG, key pair and Elastic IP. |
-| `gc` | Terminate managed instances whose TTL has expired. |
+| `destroy` | Terminate; `--all` also deletes the security group and key pair. |
 | `config` | Print the fully-resolved settings as JSON. |
 
 Common flags: `--host-name`, `--address`, `--name`, `--project`, `--region`,
-`--ttl`, `--recreate`, `--all`, `--ip`, `--file`, `-y`.
+`--instance-type`, `--provisioning-instance-type`, `--recreate`, `--all`,
+`--ip`, `-y`.
 
-## `.ec2.nix` reference
+## `ec2Host` options
 
-A plain Nix attrset; every key is optional.
+Defined in [`module.nix`](./module.nix). Every option has a default, so set only
+what you need.
 
-| Key | Default | Meaning |
+| Option | Default | Meaning |
 | --- | --- | --- |
-| `project` | git dir name | Prefix/isolation tag; scopes `list`/`destroy`/`gc`. |
-| `host` | auto if the flake has one config | `nixosConfigurations.<host>`. |
+| `project` | git dir name | Isolation tag; scopes `list`/`destroy`. |
 | `name` | `<project>-<host>` | EC2 `Name` tag. |
 | `region` | `us-east-2` | AWS region. |
-| `instanceType` | `t3.small` | EC2 type (`ARCH` comes from the flake). |
-| `diskSizeGB` / `volumeType` | `30` / `gp3` | Root EBS volume. |
-| `targetUser` | `ec2-user` | Login user on the fresh instance. |
-| `sshKey` / `keyName` | `~/.ssh/<keyName>` / `name` | SSH key pair (generated + imported if absent). |
-| `vpcId` / `subnetId` | default VPC | Network to launch into. |
-| `allowCidr` | `0.0.0.0/0` | Ingress CIDR. |
-| `enableEip` | `false` | Allocate a stable Elastic IP. |
-| `portsTcp` / `portsUdp` | `[]` | Extra ports beyond the flake's firewall. |
-| `ttl` | – | Auto-destroy after e.g. `30m`, `8h`, `2d`. |
-| `hardwareConfig` | `./hardware-configuration.nix` | `nixos-anywhere --generate-hardware-config` target (empty to skip). |
-| `nixosAnywhereRev` | pinned rev | nixos-anywhere revision to run. |
-| `remoteDir` | `/root/<project>` | Where the tree is synced on the box. |
-| `amiId` / `amiSsmParam` | Amazon Linux 2023 (by arch) | Override the base AMI. |
-| `extraTags` | – | `Key=Value,Key2=Value2`. |
-| `securityGroupName` | `<name>-sg` | Security group name. |
+| `instanceType` | `t3.small` | EC2 instance type the box ends up running as. |
+| `provisioningInstanceType` | `null` | Type used for the install, before resizing to `instanceType`. `null` picks by arch (`t3.small` / `t4g.small`). |
+| `diskSizeGB` | `30` | Root EBS volume size (`gp3`). |
+| `sshKey` / `keyName` | `null` / name | SSH key pair (generated + imported if absent). |
+| `targetUser` | `ec2-user` | Login user nixos-anywhere uses before the install. |
+| `allowCidr` | `0.0.0.0/0` | CIDR allowed to reach SSH / HTTP / HTTPS / WireGuard. |
 
-`EC2_*` environment variables override the file (e.g. `EC2_REGION`,
-`EC2_INSTANCE_TYPE`), and CLI flags win over both.
+CLI flags (`--instance-type`, `--region`, `--name`, `--project`,
+`--host-name`) override the flake for a single run.
+
+The architecture comes from the flake (`nixpkgs.hostPlatform`), so pick a
+matching family (`t4g`/`m6g` for `aarch64-linux`). Other fixed choices: `gp3`
+disks, the account's default VPC, and the Amazon Linux 2023 AMI for the flake's
+architecture.
 
 ## How it works
 
-1. `ec2` evaluates the target flake (`.ec2.nix` + `nix eval`) to learn the host,
-   architecture and firewall ports. Nothing is hard-coded per project.
+1. `ec2` evaluates the target flake (`config.ec2Host`, firewall ports and
+   architecture via `nix eval`) to learn the host and its AWS settings. Nothing
+   is hard-coded per project.
 2. `provision` creates the key pair, a security group with exactly those ports
-   (plus 22), and the instance — reusing any instance tagged `Name=<name>`.
+   (plus 22), and the instance — reusing any instance tagged `Name=<name>`. It
+   launches at `provisioningInstanceType` (2 GiB by default) so the NixOS
+   installer's ~430 MiB initrd fits in RAM; this is what lets a `t3.micro`
+   runtime box install at all.
 3. `up` runs `nixos-anywhere` over SSH to kexec into the NixOS installer and
    lay down `disko` + your config. Services (including any database) start on
    first boot.
-4. `deploy` rsyncs the tree to the box and runs `nixos-rebuild switch` there, so
-   build artefacts come from `cache.nixos.org` instead of your laptop.
+4. `up`/`install` then **resize** the box to `instanceType` (stop → modify type
+   → start). `provision` alone stops after step 2, leaving the box sized for a
+   later `install`.
+5. `deploy` rsyncs the tree to the box and runs `nixos-rebuild switch` there, so
+   build artefacts come from `cache.nixos.org` instead of your laptop. Local
+   `path:` flake inputs (e.g. a dev checkout of this tool) are unresolvable on
+   the box, so `deploy` syncs each one and passes it as `--override-input`. Use a
+   `github:` input in production.
+
+## Addresses
+
+The instance gets an **ephemeral** public IPv4 — no Elastic IP — so stopping and
+starting it changes the address. Don't hard-code it; `ec2 host` always prints
+the current one, and `ec2 ssh`/`deploy` look it up. For a stable hostname,
+allocate an Elastic IP and associate it in the console, or point a DNS record at
+the box with dynamic DNS (this repo's own config uses `services.ddclient`).
+
+Note that the provisioning resize itself is a stop/start (two cycles per `up`:
+up to the provisioning type, then down to `instanceType`), so the address
+definitely changes during a first install. `ec2 host` re-resolves, DDNS clients
+re-point, and ACME retries — an Elastic IP avoids the churn entirely.
+
+## Troubleshooting
+
+**`Kexec failed` / `kexec --load`.** The instance was too small to load the
+NixOS installer's ~430 MiB initrd into RAM. The default
+`provisioningInstanceType` (`t3.small`/`t4g.small`, 2 GiB) avoids this; if you
+hard-set a smaller one, raise it (e.g. `t3.medium`) or remove the option to go
+back to auto.
+
+**ssh on macOS.** The tool bundles the pinned OpenSSH only on Linux; on macOS it
+uses the system `ssh`, so Apple-only `~/.ssh/config` options such as
+`UseKeychain` work. If your `ssh` is something else and rejects your config, set
+`EC2_SSH=/usr/bin/ssh`, or add `IgnoreUnknown UseKeychain` to the top of
+`~/.ssh/config`.
 
 ## Development
 
 See [`AGENTS.md`](./AGENTS.md) for build/test commands, architecture,
 dependency policy and contribution notes.
-

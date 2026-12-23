@@ -10,7 +10,7 @@ fn help_lists_commands() {
     let out = ec2().arg("--help").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for cmd in ["up", "provision", "deploy", "destroy", "gc"] {
+    for cmd in ["up", "provision", "deploy", "destroy", "list"] {
         assert!(stdout.contains(cmd), "help should mention `{cmd}`");
     }
 }

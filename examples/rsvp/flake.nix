@@ -7,13 +7,16 @@
       url = "github:nix-community/disko";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # In a real project this would be github:<you>/nixos-ec2.
+    ec2.url = "path:../..";
   };
 
-  outputs = { nixpkgs, disko, ... }: {
+  outputs = { nixpkgs, disko, ec2, ... }: {
     nixosConfigurations.rsvp = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
         disko.nixosModules.disko
+        ec2.nixosModules.ec2
         ./configuration.nix
         ./hardware-configuration.nix
       ];

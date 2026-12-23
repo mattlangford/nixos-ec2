@@ -12,3 +12,10 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"
+
+# Only optimized binaries: the dev profile is optimized too, and debug info is
+# dropped, so `cargo build` / `cargo test` never leave an unoptimized cache.
+# (Nix builds use the release profile.)
+[profile.dev]
+opt-level = 3
+debug = false

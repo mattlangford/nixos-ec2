@@ -11,8 +11,6 @@ pub struct Instance {
     pub public_dns: Option<String>,
     pub public_ip: Option<String>,
     pub instance_type: String,
-    pub ttl: Option<String>,
-    pub destroy_after: Option<i64>,
 }
 
 impl Instance {
@@ -55,13 +53,13 @@ pub trait Ec2 {
     fn resolve_ami(&self, ssm_param: &str) -> Result<String>;
     fn ami_root_device(&self, ami: &str) -> Result<String>;
     fn run_instance(&self, spec: &RunSpec) -> Result<String>;
+    fn stop_instance(&self, id: &str) -> Result<()>;
+    fn start_instance(&self, id: &str) -> Result<()>;
+    fn modify_instance_type(&self, id: &str, instance_type: &str) -> Result<()>;
     fn wait_running(&self, id: &str) -> Result<()>;
+    fn wait_stopped(&self, id: &str) -> Result<()>;
     fn wait_status_ok(&self, id: &str) -> Result<()>;
     fn wait_terminated(&self, id: &str) -> Result<()>;
-    fn allocate_eip(&self) -> Result<String>;
-    fn associate_eip(&self, instance: &str, allocation: &str) -> Result<()>;
-    fn eips_for_instance(&self, instance: &str) -> Result<Vec<String>>;
-    fn release_eip(&self, allocation: &str) -> Result<()>;
     fn terminate(&self, id: &str) -> Result<()>;
 }
 
@@ -75,7 +73,9 @@ fn v(args: &[&str]) -> Vec<String> {
 
 impl AwsCli {
     pub fn new(region: impl Into<String>) -> Self {
-        Self { region: region.into() }
+        Self {
+            region: region.into(),
+        }
     }
 
     fn exec(&self, args: &[String]) -> Result<Output> {
@@ -93,7 +93,11 @@ impl AwsCli {
         with_out.push("json".into());
         let out = self.exec(&with_out)?;
         if !out.status.success() {
-            bail!("aws {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+            bail!(
+                "aws {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
         if out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(Value::Null);
@@ -105,7 +109,11 @@ impl AwsCli {
     fn check(&self, args: &[String]) -> Result<()> {
         let out = self.exec(args)?;
         if !out.status.success() {
-            bail!("aws {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+            bail!(
+                "aws {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
         Ok(())
     }
@@ -123,30 +131,82 @@ pub fn parse_instance(obj: &Value) -> Result<Instance> {
         .as_str()
         .context("instance json has no InstanceId")?
         .to_string();
-    let state = obj["State"]["Name"].as_str().unwrap_or_default().to_string();
-    let non_empty = |k: &str| -> Option<String> {
-        obj[k].as_str().filter(|s| !s.is_empty()).map(String::from)
-    };
-    let mut ttl = None;
-    let mut destroy_after = None;
-    if let Some(tags) = obj["Tags"].as_array() {
-        for t in tags {
-            match (t["Key"].as_str(), t["Value"].as_str()) {
-                (Some("Ttl"), Some(v)) => ttl = Some(v.to_string()),
-                (Some("DestroyAfter"), Some(v)) => destroy_after = v.parse::<i64>().ok(),
-                _ => {}
-            }
-        }
-    }
+    let state = obj["State"]["Name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let non_empty =
+        |k: &str| -> Option<String> { obj[k].as_str().filter(|s| !s.is_empty()).map(String::from) };
     Ok(Instance {
         id,
         state,
         public_dns: non_empty("PublicDnsName"),
         public_ip: non_empty("PublicIpAddress"),
         instance_type: obj["InstanceType"].as_str().unwrap_or_default().to_string(),
-        ttl,
-        destroy_after,
     })
+}
+
+/// Build the argv for `ec2 run-instances`. Pure so it can be asserted in tests.
+pub fn run_instance_args(spec: &RunSpec) -> Vec<String> {
+    let tag_items: Vec<String> = spec
+        .tags
+        .iter()
+        .map(|(k, val)| format!("{{Key={k},Value={val}}}"))
+        .collect();
+    let tag_spec = format!("ResourceType=instance,Tags=[{}]", tag_items.join(","));
+    let bdm = format!(
+        "DeviceName={},Ebs={{VolumeSize={},VolumeType={},DeleteOnTermination=true}}",
+        spec.root_device, spec.disk_gb, spec.volume_type
+    );
+    v(&[
+        "ec2",
+        "run-instances",
+        "--image-id",
+        &spec.ami,
+        "--instance-type",
+        &spec.instance_type,
+        "--key-name",
+        &spec.key_name,
+        "--security-group-ids",
+        &spec.security_group,
+        "--subnet-id",
+        &spec.subnet,
+        "--associate-public-ip-address",
+        "--block-device-mappings",
+        &bdm,
+        "--tag-specifications",
+        &tag_spec,
+        "--query",
+        "Instances[0].InstanceId",
+    ])
+}
+
+/// Build the argv for `ec2 modify-instance-attribute`. `--instance-type`
+/// expects an `AttributeValue` struct; the CLI shorthand is `Value=<type>`.
+pub fn modify_instance_type_args(id: &str, instance_type: &str) -> Vec<String> {
+    v(&[
+        "ec2",
+        "modify-instance-attribute",
+        "--instance-id",
+        id,
+        "--instance-type",
+        &format!("Value={instance_type}"),
+    ])
+}
+
+/// Build the argv for `ec2 authorize-security-group-ingress`.
+pub fn authorize_ingress_args(sg: &str, proto: &str, port: u16, cidr: &str) -> Vec<String> {
+    let perm =
+        format!("IpProtocol={proto},FromPort={port},ToPort={port},IpRanges=[{{CidrIp={cidr}}}]");
+    let mut args = v(&[
+        "ec2",
+        "authorize-security-group-ingress",
+        "--group-id",
+        sg,
+        "--ip-permissions",
+    ]);
+    args.push(perm);
+    args
 }
 
 impl Ec2 for AwsCli {
@@ -165,7 +225,10 @@ impl Ec2 for AwsCli {
             "--query",
             "Reservations[].Instances[].InstanceId",
         ]))?;
-        Ok(j.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()).map(String::from))
+        Ok(j.as_array()
+            .and_then(|a| a.first())
+            .and_then(|x| x.as_str())
+            .map(String::from))
     }
 
     fn get_instance(&self, id: &str) -> Result<Instance> {
@@ -213,7 +276,14 @@ impl Ec2 for AwsCli {
 
     fn import_key_pair(&self, name: &str, private_key_path: &Path) -> Result<()> {
         let material = format!("fileb://{}.pub", private_key_path.display());
-        self.check(&v(&["ec2", "import-key-pair", "--key-name", name, "--public-key-material", &material]))
+        self.check(&v(&[
+            "ec2",
+            "import-key-pair",
+            "--key-name",
+            name,
+            "--public-key-material",
+            &material,
+        ]))
     }
 
     fn delete_key_pair(&self, name: &str) -> Result<()> {
@@ -233,11 +303,14 @@ impl Ec2 for AwsCli {
     }
 
     fn first_subnet(&self, vpc: &str) -> Result<Option<String>> {
+        // Only a subnet that auto-assigns public IPv4 will be reachable.
         let j = self.json(&v(&[
             "ec2",
             "describe-subnets",
             "--filters",
             &format!("Name=vpc-id,Values={vpc}"),
+            "Name=state,Values=available",
+            "Name=map-public-ip-on-launch,Values=true",
             "--query",
             "Subnets[0].SubnetId",
         ]))?;
@@ -278,14 +351,18 @@ impl Ec2 for AwsCli {
     }
 
     fn authorize_ingress(&self, sg: &str, proto: &str, port: u16, cidr: &str) -> Result<()> {
-        // Duplicate rules are expected on re-runs; ignore their error.
-        let perm = format!(
-            "IpProtocol={proto},FromPort={port},ToPort={port},IpRanges=[{{CidrIp={cidr}}}]"
-        );
-        let mut args = v(&["ec2", "authorize-security-group-ingress", "--group-id", sg, "--ip-permissions"]);
-        args.push(perm);
-        let _ = self.check(&args);
-        Ok(())
+        let args = authorize_ingress_args(sg, proto, port, cidr);
+        let out = self.exec(&args)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Re-runs are expected to hit duplicate rules; that is the only error
+        // we tolerate. Permission/malformed-CIDR errors must surface.
+        if stderr.contains("InvalidPermission.Duplicate") {
+            return Ok(());
+        }
+        bail!("aws {} failed: {}", args.join(" "), stderr.trim())
     }
 
     fn resolve_ami(&self, ssm_param: &str) -> Result<String> {
@@ -313,75 +390,57 @@ impl Ec2 for AwsCli {
     }
 
     fn run_instance(&self, spec: &RunSpec) -> Result<String> {
-        let tag_items: Vec<String> = spec
-            .tags
-            .iter()
-            .map(|(k, val)| format!("{{Key={k},Value={val}}}"))
-            .collect();
-        let tag_spec = format!("ResourceType=instance,Tags=[{}]", tag_items.join(","));
-        let bdm = format!(
-            "DeviceName={},Ebs={{VolumeSize={},VolumeType={},DeleteOnTermination=true}}",
-            spec.root_device, spec.disk_gb, spec.volume_type
-        );
-        let j = self.json(&v(&[
-            "ec2",
-            "run-instances",
-            "--image-id",
-            &spec.ami,
-            "--instance-type",
-            &spec.instance_type,
-            "--key-name",
-            &spec.key_name,
-            "--security-group-ids",
-            &spec.security_group,
-            "--subnet-id",
-            &spec.subnet,
-            "--associate-public-ip-address",
-            "--block-device-mappings",
-            &bdm,
-            "--tag-specifications",
-            &tag_spec,
-            "--query",
-            "Instances[0].InstanceId",
-        ]))?;
+        let j = self.json(&run_instance_args(spec))?;
         Self::string_field(&j, "run-instances InstanceId")
     }
 
+    fn stop_instance(&self, id: &str) -> Result<()> {
+        self.check(&v(&["ec2", "stop-instances", "--instance-ids", id]))
+    }
+
+    fn start_instance(&self, id: &str) -> Result<()> {
+        self.check(&v(&["ec2", "start-instances", "--instance-ids", id]))
+    }
+
+    fn modify_instance_type(&self, id: &str, instance_type: &str) -> Result<()> {
+        self.check(&modify_instance_type_args(id, instance_type))
+    }
+
     fn wait_running(&self, id: &str) -> Result<()> {
-        self.check(&v(&["ec2", "wait", "instance-running", "--instance-ids", id]))
+        self.check(&v(&[
+            "ec2",
+            "wait",
+            "instance-running",
+            "--instance-ids",
+            id,
+        ]))
+    }
+    fn wait_stopped(&self, id: &str) -> Result<()> {
+        self.check(&v(&[
+            "ec2",
+            "wait",
+            "instance-stopped",
+            "--instance-ids",
+            id,
+        ]))
     }
     fn wait_status_ok(&self, id: &str) -> Result<()> {
-        self.check(&v(&["ec2", "wait", "instance-status-ok", "--instance-ids", id]))
+        self.check(&v(&[
+            "ec2",
+            "wait",
+            "instance-status-ok",
+            "--instance-ids",
+            id,
+        ]))
     }
     fn wait_terminated(&self, id: &str) -> Result<()> {
-        self.check(&v(&["ec2", "wait", "instance-terminated", "--instance-ids", id]))
-    }
-
-    fn allocate_eip(&self) -> Result<String> {
-        let j = self.json(&v(&["ec2", "allocate-address", "--domain", "vpc", "--query", "AllocationId"]))?;
-        Self::string_field(&j, "allocate-address AllocationId")
-    }
-
-    fn associate_eip(&self, instance: &str, allocation: &str) -> Result<()> {
-        self.check(&v(&["ec2", "associate-address", "--instance-id", instance, "--allocation-id", allocation]))
-    }
-
-    fn eips_for_instance(&self, instance: &str) -> Result<Vec<String>> {
-        let j = self.json(&v(&[
+        self.check(&v(&[
             "ec2",
-            "describe-addresses",
-            "--filters",
-            &format!("Name=instance-id,Values={instance}"),
-            "--query",
-            "Addresses[].AllocationId",
-        ]))?;
-        Ok(j.as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-            .unwrap_or_default())
-    }
-
-    fn release_eip(&self, allocation: &str) -> Result<()> {
-        self.check(&v(&["ec2", "release-address", "--allocation-id", allocation]))
+            "wait",
+            "instance-terminated",
+            "--instance-ids",
+            id,
+        ]))
     }
 
     fn terminate(&self, id: &str) -> Result<()> {
@@ -395,25 +454,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_instance_with_tags() {
+    fn parses_instance() {
         let obj = json!({
             "InstanceId": "i-123",
             "State": { "Name": "running" },
             "PublicDnsName": "ec2-1-2-3-4.example.com",
             "PublicIpAddress": "1.2.3.4",
             "InstanceType": "t3.small",
-            "Tags": [
-                { "Key": "Name", "Value": "box" },
-                { "Key": "Ttl", "Value": "8h" },
-                { "Key": "DestroyAfter", "Value": "29800" }
-            ]
         });
         let i = parse_instance(&obj).unwrap();
         assert_eq!(i.id, "i-123");
         assert_eq!(i.state, "running");
         assert_eq!(i.host(), Some("ec2-1-2-3-4.example.com"));
-        assert_eq!(i.ttl.as_deref(), Some("8h"));
-        assert_eq!(i.destroy_after, Some(29800));
+        assert_eq!(i.instance_type, "t3.small");
     }
 
     #[test]
@@ -427,6 +480,48 @@ mod tests {
         let i = parse_instance(&obj).unwrap();
         assert_eq!(i.public_dns, None);
         assert_eq!(i.host(), Some("9.9.9.9"));
+    }
+
+    #[test]
+    fn run_instance_args_include_launch_spec() {
+        let spec = RunSpec {
+            ami: "ami-1".into(),
+            instance_type: "t3.small".into(),
+            key_name: "k".into(),
+            security_group: "sg-1".into(),
+            subnet: "subnet-1".into(),
+            root_device: "/dev/xvda".into(),
+            disk_gb: 20,
+            volume_type: "gp3".into(),
+            tags: vec![("Name".into(), "box".into())],
+        };
+        let args = run_instance_args(&spec);
+        assert!(args.contains(&"ami-1".to_string()));
+        assert!(args.contains(&"t3.small".to_string()));
+        assert!(args.contains(&"subnet-1".to_string()));
+        assert!(args.contains(
+            &"DeviceName=/dev/xvda,Ebs={VolumeSize=20,VolumeType=gp3,DeleteOnTermination=true}"
+                .to_string()
+        ));
+        assert!(args.contains(&"ResourceType=instance,Tags=[{Key=Name,Value=box}]".to_string()));
+    }
+
+    #[test]
+    fn modify_instance_type_args_build_attribute_value() {
+        let args = modify_instance_type_args("i-123", "t3.micro");
+        assert!(args.contains(&"ec2".to_string()));
+        assert!(args.contains(&"modify-instance-attribute".to_string()));
+        assert!(args.contains(&"i-123".to_string()));
+        assert!(args.contains(&"Value=t3.micro".to_string()));
+    }
+
+    #[test]
+    fn authorize_ingress_args_build_ip_permission() {
+        let args = authorize_ingress_args("sg-1", "tcp", 22, "10.0.0.0/8");
+        assert!(args.contains(&"sg-1".to_string()));
+        assert!(args.contains(
+            &"IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=10.0.0.0/8}]".to_string()
+        ));
     }
 
     #[test]

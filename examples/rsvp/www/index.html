@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RSVP</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>RSVP</h1>
+
+      <form id="rsvp-form">
+        <label>
+          Name
+          <input name="name" required autocomplete="name" />
+        </label>
+        <label class="check">
+          <input type="checkbox" name="attending" checked />
+          I can make it
+        </label>
+        <button type="submit">Send</button>
+      </form>
+
+      <p id="status" role="status"></p>
+
+      <h2>Who's coming</h2>
+      <ul id="guest-list"></ul>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

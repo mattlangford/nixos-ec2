@@ -8,6 +8,8 @@ pub trait Flake {
     fn host_system(&self, host: &str) -> Result<Option<String>>;
     fn tcp_ports(&self, host: &str) -> Result<Vec<u16>>;
     fn udp_ports(&self, host: &str) -> Result<Vec<u16>>;
+    /// The evaluated `config.ec2Host` attrset (empty if the module is not imported).
+    fn ec2_options(&self, host: &str) -> Result<serde_json::Value>;
     fn eval_toplevel(&self, host: &str) -> Result<()>;
 }
 
@@ -18,7 +20,9 @@ pub struct NixFlake {
 
 impl Default for NixFlake {
     fn default() -> Self {
-        Self { flake_ref: ".".to_string() }
+        Self {
+            flake_ref: ".".to_string(),
+        }
     }
 }
 
@@ -33,7 +37,10 @@ fn nix_json(ref_: &str, attr: &str) -> Result<serde_json::Value> {
     let installable = format!("{ref_}#{attr}");
     let out = run_nix(&["eval", "--json", &installable])?;
     if !out.status.success() {
-        bail!("nix eval {installable} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "nix eval {installable} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     Ok(serde_json::from_slice(&out.stdout)?)
 }
@@ -42,14 +49,22 @@ fn nix_raw(ref_: &str, attr: &str) -> Result<String> {
     let installable = format!("{ref_}#{attr}");
     let out = run_nix(&["eval", "--raw", &installable])?;
     if !out.status.success() {
-        bail!("nix eval {installable} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "nix eval {installable} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn json_ports(v: &serde_json::Value) -> Vec<u16> {
     v.as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_u64()).map(|n| n as u16).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_u64())
+                .map(|n| n as u16)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -69,7 +84,31 @@ impl Flake for NixFlake {
             );
         }
         let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-        Ok(v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default())
+        Ok(v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn ec2_options(&self, host: &str) -> Result<serde_json::Value> {
+        let installable = format!(
+            "{}#nixosConfigurations.{host}.config.ec2Host",
+            self.flake_ref
+        );
+        let out = run_nix(&["eval", "--json", &installable])?;
+        if out.status.success() {
+            return Ok(serde_json::from_slice(&out.stdout).context("parsing config.ec2Host")?);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Distinguish "the project didn't import nixosModules.ec2" (fine, use
+        // defaults) from a real evaluation error (must surface).
+        if stderr.contains("attribute 'ec2Host' missing") {
+            return Ok(serde_json::json!({}));
+        }
+        bail!("could not evaluate {installable}: {}", stderr.trim())
     }
 
     fn host_system(&self, host: &str) -> Result<Option<String>> {
@@ -89,15 +128,19 @@ impl Flake for NixFlake {
     }
 
     fn tcp_ports(&self, host: &str) -> Result<Vec<u16>> {
-        Ok(nix_json(&self.flake_ref, &format!("nixosConfigurations.{host}.config.networking.firewall.allowedTCPPorts"))
-            .map(|v| json_ports(&v))
-            .unwrap_or_default())
+        let v = nix_json(
+            &self.flake_ref,
+            &format!("nixosConfigurations.{host}.config.networking.firewall.allowedTCPPorts"),
+        )?;
+        Ok(json_ports(&v))
     }
 
     fn udp_ports(&self, host: &str) -> Result<Vec<u16>> {
-        Ok(nix_json(&self.flake_ref, &format!("nixosConfigurations.{host}.config.networking.firewall.allowedUDPPorts"))
-            .map(|v| json_ports(&v))
-            .unwrap_or_default())
+        let v = nix_json(
+            &self.flake_ref,
+            &format!("nixosConfigurations.{host}.config.networking.firewall.allowedUDPPorts"),
+        )?;
+        Ok(json_ports(&v))
     }
 
     fn eval_toplevel(&self, host: &str) -> Result<()> {
@@ -113,11 +156,13 @@ impl Flake for NixFlake {
 }
 
 #[cfg(test)]
+#[derive(Default)]
 pub struct FakeFlake {
     pub hosts: Vec<String>,
     pub system: Option<String>,
     pub tcp: Vec<u16>,
     pub udp: Vec<u16>,
+    pub ec2: serde_json::Value,
 }
 
 #[cfg(test)]
@@ -133,6 +178,9 @@ impl Flake for FakeFlake {
     }
     fn udp_ports(&self, _host: &str) -> Result<Vec<u16>> {
         Ok(self.udp.clone())
+    }
+    fn ec2_options(&self, _host: &str) -> Result<serde_json::Value> {
+        Ok(self.ec2.clone())
     }
     fn eval_toplevel(&self, _host: &str) -> Result<()> {
         Ok(())

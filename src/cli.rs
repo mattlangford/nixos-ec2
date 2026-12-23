@@ -21,7 +21,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "TAG")]
     pub name: Option<String>,
 
-    /// Project tag, used to scope list/destroy/gc.
+    /// Project tag, used to scope list/destroy.
     #[arg(long, global = true, value_name = "NAME")]
     pub project: Option<String>,
 
@@ -29,17 +29,17 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "REGION")]
     pub region: Option<String>,
 
-    /// Auto-destroy after e.g. 30m, 8h, 2d (sets a DestroyAfter tag).
-    #[arg(long, global = true, value_name = "DURATION")]
-    pub ttl: Option<String>,
+    /// EC2 instance type (overrides ec2Host.instanceType).
+    #[arg(long, global = true, value_name = "TYPE")]
+    pub instance_type: Option<String>,
+
+    /// Instance type used for the install, before resizing to --instance-type.
+    #[arg(long, global = true, value_name = "TYPE")]
+    pub provisioning_instance_type: Option<String>,
 
     /// Terminate any existing instance before creating a new one.
     #[arg(long, global = true)]
     pub recreate: bool,
-
-    /// Project config to read (a plain Nix attrset).
-    #[arg(long, global = true, env = "EC2_FILE", default_value = ".ec2.nix", value_name = "PATH")]
-    pub file: String,
 
     /// Do not prompt before destructive steps.
     #[arg(short = 'y', long, global = true)]
@@ -66,18 +66,16 @@ pub enum Command {
         #[arg(long)]
         ip: bool,
     },
-    /// Show the instance's state, type, host and TTL.
+    /// Show the instance's state, type and host.
     Status,
     /// List managed instances for this project.
     List,
     /// Terminate the instance.
     Destroy {
-        /// Also delete the security group, key pair and Elastic IP.
+        /// Also delete the security group and key pair.
         #[arg(long)]
         all: bool,
     },
-    /// Terminate managed instances whose TTL has expired.
-    Gc,
     /// Print the resolved configuration as JSON.
     Config,
 }
@@ -90,7 +88,8 @@ impl Cli {
             name: self.name.clone(),
             project: self.project.clone(),
             region: self.region.clone(),
-            ttl: self.ttl.clone(),
+            instance_type: self.instance_type.clone(),
+            provisioning_instance_type: self.provisioning_instance_type.clone(),
         }
     }
 }
@@ -106,12 +105,12 @@ mod tests {
 
     #[test]
     fn parses_global_flags_before_and_after_subcommand() {
-        let a = parse(&["ec2", "--ttl", "8h", "up"]);
+        let a = parse(&["ec2", "--region", "us-west-2", "up"]);
         assert_eq!(a.command, Command::Up);
-        assert_eq!(a.ttl.as_deref(), Some("8h"));
+        assert_eq!(a.region.as_deref(), Some("us-west-2"));
 
-        let b = parse(&["ec2", "up", "--ttl=8h"]);
-        assert_eq!(b.ttl.as_deref(), Some("8h"));
+        let b = parse(&["ec2", "up", "--region=us-west-2"]);
+        assert_eq!(b.region.as_deref(), Some("us-west-2"));
     }
 
     #[test]
@@ -128,6 +127,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_instance_type() {
+        let c = parse(&["ec2", "up", "--instance-type", "t3.micro"]);
+        assert_eq!(c.instance_type.as_deref(), Some("t3.micro"));
+    }
+
+    #[test]
+    fn parses_provisioning_instance_type() {
+        let before = parse(&["ec2", "--provisioning-instance-type", "t3.small", "up"]);
+        assert_eq!(
+            before.provisioning_instance_type.as_deref(),
+            Some("t3.small")
+        );
+
+        let after = parse(&["ec2", "up", "--provisioning-instance-type=t3.medium"]);
+        assert_eq!(
+            after.provisioning_instance_type.as_deref(),
+            Some("t3.medium")
+        );
+    }
+
+    #[test]
     fn rejects_unknown_command() {
         assert!(Cli::try_parse_from(["ec2", "frobnicate"]).is_err());
     }
@@ -139,6 +159,6 @@ mod tests {
 
     #[test]
     fn missing_value_is_an_error() {
-        assert!(Cli::try_parse_from(["ec2", "up", "--ttl"]).is_err());
+        assert!(Cli::try_parse_from(["ec2", "up", "--region"]).is_err());
     }
 }

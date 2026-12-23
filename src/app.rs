@@ -1,9 +1,9 @@
-use crate::error::{anyhow, Context, Result};
+use crate::error::{anyhow, bail, Context, Result};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::aws::{Ec2, RunSpec};
-use crate::config::{build_tags, Settings, MANAGED_BY};
+use crate::config::{build_tags, Settings, HARDWARE_CONFIG, NIXOS_ANYWHERE_REV, VOLUME_TYPE};
 use crate::tools::{Runner, Tools};
 
 /// Find the address to operate on: an explicit override, or the public DNS/IP
@@ -28,7 +28,6 @@ pub fn provision(
     tools: &dyn Tools,
     s: &Settings,
     recreate: bool,
-    now: i64,
     log: &mut dyn Write,
 ) -> Result<String> {
     if let Some(id) = ec2.find_instance_by_name(&s.name)? {
@@ -58,21 +57,20 @@ pub fn provision(
         ec2.import_key_pair(&s.key_name, &key_path)?;
     }
 
-    // Network.
-    let vpc = match &s.vpc_id {
-        Some(v) => v.clone(),
-        None => ec2.default_vpc()?.context("no default VPC; set vpcId in .ec2.nix")?,
-    };
-    let subnet = match &s.subnet_id {
-        Some(v) => v.clone(),
-        None => ec2.first_subnet(&vpc)?.context("no subnet found; set subnetId in .ec2.nix")?,
-    };
+    // Network (always the default VPC).
+    let vpc = ec2
+        .default_vpc()?
+        .context("no default VPC in this region")?;
+    let subnet = ec2
+        .first_subnet(&vpc)?
+        .context("no public subnet in the default VPC (enable auto-assign public IPv4)")?;
 
-    let sg = match ec2.find_security_group(&s.sg_name, &vpc)? {
+    let sg_name = s.sg_name();
+    let sg = match ec2.find_security_group(&sg_name, &vpc)? {
         Some(g) => g,
         None => {
-            writeln!(log, ">> Creating security group '{}' ...", s.sg_name)?;
-            ec2.create_security_group(&s.sg_name, &vpc, &format!("NixOS {}", s.name))?
+            writeln!(log, ">> Creating security group '{sg_name}' ...")?;
+            ec2.create_security_group(&sg_name, &vpc, &format!("NixOS {}", s.name))?
         }
     };
     for p in &s.tcp_ports {
@@ -81,38 +79,40 @@ pub fn provision(
     for p in &s.udp_ports {
         ec2.authorize_ingress(&sg, "udp", *p, &s.allow_cidr)?;
     }
-    writeln!(log, ">> Security group: {sg} (tcp: {:?} udp: {:?})", s.tcp_ports, s.udp_ports)?;
+    writeln!(
+        log,
+        ">> Security group: {sg} (tcp: {:?} udp: {:?})",
+        s.tcp_ports, s.udp_ports
+    )?;
 
     // AMI + launch.
-    let ami = match &s.ami_id {
-        Some(a) => a.clone(),
-        None => ec2.resolve_ami(&s.ami_ssm_param)?,
-    };
+    let ami = ec2.resolve_ami(&s.ami_ssm_param())?;
     let root_device = ec2.ami_root_device(&ami)?;
-    let tags = build_tags(&s.name, &s.project, s.ttl.as_deref(), now, &s.extra_tags)?;
+    let tags = build_tags(&s.name, &s.project);
 
-    writeln!(log, ">> Launching {} ({}) ...", s.instance_type, s.arch)?;
+    writeln!(
+        log,
+        ">> Launching {} ({}) ...",
+        s.provisioning_instance_type, s.arch
+    )?;
     let spec = RunSpec {
         ami,
-        instance_type: s.instance_type.clone(),
+        instance_type: s.provisioning_instance_type.clone(),
         key_name: s.key_name.clone(),
         security_group: sg,
         subnet,
         root_device,
         disk_gb: s.disk_gb,
-        volume_type: s.volume_type.clone(),
+        volume_type: VOLUME_TYPE.to_string(),
         tags,
     };
     let id = ec2.run_instance(&spec)?;
-    writeln!(log, ">> Waiting for {id} to be running + pass status checks ...")?;
+    writeln!(
+        log,
+        ">> Waiting for {id} to be running + pass status checks ..."
+    )?;
     ec2.wait_running(&id)?;
     ec2.wait_status_ok(&id)?;
-
-    if s.enable_eip {
-        writeln!(log, ">> Allocating and associating an Elastic IP ...")?;
-        let alloc = ec2.allocate_eip()?;
-        ec2.associate_eip(&id, &alloc)?;
-    }
 
     let inst = ec2.get_instance(&id)?;
     if let Some(h) = inst.host() {
@@ -121,8 +121,46 @@ pub fn provision(
     Ok(id)
 }
 
-/// Terminate the instance. `all` also releases its EIP and deletes the
-/// security group and key pair.
+/// Make sure `id` is running at `want`, resizing if needed.
+///
+/// Stop/modify/start only when the type actually differs; also starts an
+/// instance left stopped by a previous run. No-op when already correct.
+pub fn ensure_instance_type(
+    ec2: &dyn Ec2,
+    id: &str,
+    want: &str,
+    log: &mut dyn Write,
+) -> Result<()> {
+    let inst = ec2.get_instance(id)?;
+    let running = inst.state == "running";
+    if running && inst.instance_type == want {
+        return Ok(());
+    }
+    if running {
+        writeln!(
+            log,
+            ">> Resizing {id} {} -> {want} (stop/modify/start) ...",
+            inst.instance_type
+        )?;
+        ec2.stop_instance(id)?;
+    } else {
+        writeln!(
+            log,
+            ">> Starting {id} at {want} (currently {}) ...",
+            inst.instance_type
+        )?;
+    }
+    ec2.wait_stopped(id)?; // immediate if already stopped
+    if inst.instance_type != want {
+        ec2.modify_instance_type(id, want)?;
+    }
+    ec2.start_instance(id)?;
+    ec2.wait_running(id)?;
+    ec2.wait_status_ok(id)?;
+    Ok(())
+}
+
+/// Terminate the instance. `all` also deletes the security group and key pair.
 pub fn destroy(ec2: &dyn Ec2, s: &Settings, all: bool, log: &mut dyn Write) -> Result<()> {
     let id = match ec2.find_instance_by_name(&s.name)? {
         Some(id) => id,
@@ -131,53 +169,75 @@ pub fn destroy(ec2: &dyn Ec2, s: &Settings, all: bool, log: &mut dyn Write) -> R
             return Ok(());
         }
     };
-    let eips = if all { ec2.eips_for_instance(&id).unwrap_or_default() } else { Vec::new() };
 
     writeln!(log, ">> Terminating {id} ...")?;
     ec2.terminate(&id)?;
     ec2.wait_terminated(&id)?;
 
     if all {
-        for alloc in eips {
-            writeln!(log, ">> Releasing EIP {alloc} ...")?;
-            let _ = ec2.release_eip(&alloc);
+        let sg_name = s.sg_name();
+        writeln!(log, ">> Deleting security group '{sg_name}' ...")?;
+        if let Err(e) = ec2.delete_security_group(&sg_name) {
+            writeln!(log, "!! could not delete security group '{sg_name}': {e}")?;
         }
-        writeln!(log, ">> Deleting security group '{}' ...", s.sg_name)?;
-        let _ = ec2.delete_security_group(&s.sg_name);
         writeln!(log, ">> Deleting key pair '{}' ...", s.key_name)?;
-        let _ = ec2.delete_key_pair(&s.key_name);
+        if let Err(e) = ec2.delete_key_pair(&s.key_name) {
+            writeln!(log, "!! could not delete key pair '{}': {e}", s.key_name)?;
+        }
     }
     writeln!(log, ">> Done.")?;
     Ok(())
 }
 
-/// Terminate managed instances whose `DestroyAfter` tag has passed. Returns
-/// how many were terminated.
-pub fn gc(
-    ec2: &dyn Ec2,
-    project: Option<&str>,
-    now: i64,
-    log: &mut dyn Write,
-) -> Result<usize> {
-    let instances = ec2.list_managed(MANAGED_BY, project)?;
-    let mut terminated = 0;
-    for inst in instances {
-        if let Some(after) = inst.destroy_after {
-            if after < now {
-                writeln!(log, ">> TTL expired: terminating {} ...", inst.id)?;
-                ec2.terminate(&inst.id)?;
-                terminated += 1;
+/// Local `path:` flake inputs that a remote `nixos-rebuild` cannot resolve.
+/// Returns `(input name, absolute path)` from `flake.lock`.
+pub fn local_flake_inputs(cwd: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let lock = cwd.join("flake.lock");
+    if !lock.exists() {
+        return Ok(Vec::new());
+    }
+    let data = std::fs::read(&lock).with_context(|| format!("reading {}", lock.display()))?;
+    let json: serde_json::Value = serde_json::from_slice(&data).context("parsing flake.lock")?;
+    let mut out = Vec::new();
+    if let Some(nodes) = json["nodes"].as_object() {
+        let root = json["root"].as_str().unwrap_or("root");
+        if let Some(inputs) = nodes.get(root).and_then(|n| n["inputs"].as_object()) {
+            for (name, node_ref) in inputs {
+                let Some(key) = node_ref.as_str() else {
+                    continue;
+                };
+                let locked = &nodes[key]["locked"];
+                if locked["type"] == "path" {
+                    if let Some(p) = locked["path"].as_str() {
+                        let path = if Path::new(p).is_absolute() {
+                            PathBuf::from(p)
+                        } else {
+                            cwd.join(p)
+                        };
+                        out.push((name.clone(), path));
+                    }
+                }
             }
         }
     }
-    if terminated == 0 {
-        writeln!(log, ">> Nothing expired.")?;
-    }
-    Ok(terminated)
+    Ok(out)
 }
 
+/// Client `ssh` binary. Override with `EC2_SSH=/usr/bin/ssh` when the bundled
+/// one cannot parse your `~/.ssh/config` (e.g. Apple's `UseKeychain`).
+pub fn ssh_program() -> String {
+    std::env::var("EC2_SSH").unwrap_or_else(|_| "ssh".to_string())
+}
+
+/// `-i <key>` when we have a usable key. `s.ssh_key` is set when one already
+/// existed at resolve time; if `provision` just generated it in this run, fall
+/// back to the default location so the install still gets `-i`.
 pub fn key_args(s: &Settings) -> Vec<String> {
-    match &s.ssh_key {
+    let key = s
+        .ssh_key
+        .as_ref()
+        .or_else(|| s.key_path.exists().then_some(&s.key_path));
+    match key {
         Some(p) => vec!["-i".to_string(), p.display().to_string()],
         None => Vec::new(),
     }
@@ -187,7 +247,7 @@ pub fn key_args(s: &Settings) -> Vec<String> {
 pub fn install_args(s: &Settings, host: &str) -> Vec<String> {
     let mut a = vec![
         "run".to_string(),
-        format!("github:nix-community/nixos-anywhere/{}", s.nixos_anywhere_rev),
+        format!("github:nix-community/nixos-anywhere/{NIXOS_ANYWHERE_REV}"),
         "--".to_string(),
     ];
     a.extend(key_args(s));
@@ -195,33 +255,85 @@ pub fn install_args(s: &Settings, host: &str) -> Vec<String> {
     a.push(format!(".#{}", s.host));
     a.push("--build-on".to_string());
     a.push("remote".to_string());
-    if let Some(hw) = &s.hardware_config {
-        a.push("--generate-hardware-config".to_string());
-        a.push("nixos-generate-config".to_string());
-        a.push(hw.clone());
-    }
+    a.push("--generate-hardware-config".to_string());
+    a.push("nixos-generate-config".to_string());
+    a.push(HARDWARE_CONFIG.to_string());
     a.push("--target-host".to_string());
     a.push(format!("{}@{}", s.target_user, host));
     a
 }
 
-pub fn rsync_args(s: &Settings, host: &str, cwd: &Path) -> Vec<String> {
+fn rsync_cmd(
+    s: &Settings,
+    host: &str,
+    src: &Path,
+    dest: &str,
+    excludes: &[&str],
+    mkpath: bool,
+) -> Vec<String> {
     let key = key_args(s);
-    let ssh_cmd = if key.is_empty() { "ssh".to_string() } else { format!("ssh {}", key.join(" ")) };
-    let mut a = vec!["-rltpz".to_string(), "--delete".to_string(), "-e".to_string(), ssh_cmd];
-    for ex in [".git", "result", "result-*", "clients"] {
-        a.push("--exclude".to_string());
-        a.push(ex.to_string());
+    let ssh = ssh_program();
+    let ssh_cmd = if key.is_empty() {
+        ssh
+    } else {
+        format!("{ssh} {}", key.join(" "))
+    };
+    let mut a = vec![
+        "-rltpz".to_string(),
+        "--delete".to_string(),
+        "-e".to_string(),
+        ssh_cmd,
+    ];
+    if mkpath {
+        // The receiver only creates the final path component otherwise.
+        a.push("--mkpath".to_string());
     }
-    a.push(format!("{}/", cwd.display()));
-    a.push(format!("root@{host}:{}/", s.remote_dir));
+    for ex in excludes {
+        a.push("--exclude".to_string());
+        a.push((*ex).to_string());
+    }
+    a.push(format!("{}/", src.display()));
+    a.push(format!("root@{host}:{dest}/"));
     a
 }
 
-pub fn rebuild_args(s: &Settings, host: &str) -> Vec<String> {
+pub fn rsync_args(s: &Settings, host: &str, cwd: &Path) -> Vec<String> {
+    // `.ec2-inputs` is managed by the per-input syncs; keeping it out of the
+    // tree's `--delete` means it isn't wiped before they run.
+    rsync_cmd(
+        s,
+        host,
+        cwd,
+        &s.remote_dir(),
+        &[".git", "result", "result-*", "clients", ".ec2-inputs"],
+        false,
+    )
+}
+
+pub fn rsync_input_args(s: &Settings, host: &str, src: &Path, dest: &str) -> Vec<String> {
+    rsync_cmd(
+        s,
+        host,
+        src,
+        dest,
+        &[".git", "target", "result", "result-*"],
+        true,
+    )
+}
+
+/// Remote `nixos-rebuild`, with `--override-input` for any synced local inputs.
+pub fn rebuild_args(s: &Settings, host: &str, overrides: &[(String, String)]) -> Vec<String> {
     let mut a = key_args(s);
     a.push(format!("root@{host}"));
-    a.push(format!("nixos-rebuild switch --flake '{}#{}'", s.remote_dir, s.host));
+    let mut cmd = format!(
+        "nixos-rebuild switch --flake '{}#{}'",
+        s.remote_dir(),
+        s.host
+    );
+    for (name, path) in overrides {
+        cmd.push_str(&format!(" --override-input {name} path:{path}"));
+    }
+    a.push(cmd);
     a
 }
 
@@ -230,8 +342,25 @@ pub fn install(runner: &dyn Runner, s: &Settings, host: &str) -> Result<()> {
 }
 
 pub fn deploy(runner: &dyn Runner, s: &Settings, host: &str, cwd: &Path) -> Result<()> {
+    let remote_dir = s.remote_dir();
     runner.run("rsync", &rsync_args(s, host, cwd))?;
-    runner.run("ssh", &rebuild_args(s, host))
+
+    // The remote evaluates the flake itself, so a `path:` input pointing at the
+    // dev machine is unresolvable there. Sync each one and override it.
+    let mut overrides = Vec::new();
+    for (name, path) in local_flake_inputs(cwd)? {
+        if !path.exists() {
+            bail!(
+                "local flake input '{name}' points at {} which does not exist",
+                path.display()
+            );
+        }
+        let dest = format!("{remote_dir}/.ec2-inputs/{name}");
+        runner.run("rsync", &rsync_input_args(s, host, &path, &dest))?;
+        overrides.push((name, dest));
+    }
+
+    runner.run(&ssh_program(), &rebuild_args(s, host, &overrides))
 }
 
 #[cfg(test)]
@@ -253,14 +382,15 @@ mod tests {
         root_device: String,
         run_id: String,
         managed: Vec<Instance>,
-        eips: Vec<String>,
         imported: RefCell<Vec<String>>,
         authorized: RefCell<Vec<(String, u16)>>,
         run_spec: RefCell<Option<RunSpec>>,
         terminated: RefCell<Vec<String>>,
-        released: RefCell<Vec<String>>,
         deleted_sg: RefCell<Vec<String>>,
         deleted_key: RefCell<Vec<String>>,
+        /// Ordered log of state-changing calls, for asserting sequences.
+        ops: RefCell<Vec<String>>,
+        modified: RefCell<Vec<(String, String)>>,
     }
 
     impl Ec2 for MockEc2 {
@@ -317,26 +447,36 @@ mod tests {
             *self.run_spec.borrow_mut() = Some(spec.clone());
             Ok(self.run_id.clone())
         }
+        fn stop_instance(&self, _id: &str) -> Result<()> {
+            self.ops.borrow_mut().push("stop".into());
+            Ok(())
+        }
+        fn start_instance(&self, _id: &str) -> Result<()> {
+            self.ops.borrow_mut().push("start".into());
+            Ok(())
+        }
+        fn modify_instance_type(&self, id: &str, instance_type: &str) -> Result<()> {
+            self.ops
+                .borrow_mut()
+                .push(format!("modify:{instance_type}"));
+            self.modified
+                .borrow_mut()
+                .push((id.to_string(), instance_type.to_string()));
+            Ok(())
+        }
         fn wait_running(&self, _id: &str) -> Result<()> {
+            self.ops.borrow_mut().push("wait_running".into());
+            Ok(())
+        }
+        fn wait_stopped(&self, _id: &str) -> Result<()> {
+            self.ops.borrow_mut().push("wait_stopped".into());
             Ok(())
         }
         fn wait_status_ok(&self, _id: &str) -> Result<()> {
+            self.ops.borrow_mut().push("wait_status_ok".into());
             Ok(())
         }
         fn wait_terminated(&self, _id: &str) -> Result<()> {
-            Ok(())
-        }
-        fn allocate_eip(&self) -> Result<String> {
-            Ok("eip-alloc".to_string())
-        }
-        fn associate_eip(&self, _i: &str, _a: &str) -> Result<()> {
-            Ok(())
-        }
-        fn eips_for_instance(&self, _i: &str) -> Result<Vec<String>> {
-            Ok(self.eips.clone())
-        }
-        fn release_eip(&self, alloc: &str) -> Result<()> {
-            self.released.borrow_mut().push(alloc.to_string());
             Ok(())
         }
         fn terminate(&self, id: &str) -> Result<()> {
@@ -371,7 +511,9 @@ mod tests {
 
     impl Runner for RecRunner {
         fn run(&self, program: &str, args: &[String]) -> Result<()> {
-            self.calls.borrow_mut().push((program.to_string(), args.to_vec()));
+            self.calls
+                .borrow_mut()
+                .push((program.to_string(), args.to_vec()));
             Ok(())
         }
     }
@@ -382,16 +524,16 @@ mod tests {
             project: "proj".into(),
             host: "web".into(),
             arch: "x86_64".into(),
+            instance_type: "t3.small".into(),
+            provisioning_instance_type: "t3.small".into(),
             tcp_ports: vec![22, 80, 443],
             udp_ports: vec![51820],
             ssh_key: Some(PathBuf::from("/keys/k")),
             key_path: PathBuf::from("/keys/k"),
             key_name: "nixos-web".into(),
             disk_gb: 30,
-            sg_name: "nixos-web-sg".into(),
             target_user: "ec2-user".into(),
-            remote_dir: "/root/proj".into(),
-            nixos_anywhere_rev: crate::config::DEFAULT_ANYWHERE_REV.to_string(),
+            allow_cidr: "0.0.0.0/0".into(),
             ..Default::default()
         }
     }
@@ -415,10 +557,13 @@ mod tests {
     #[test]
     fn provision_creates_instance_with_expected_tags_and_ports() {
         let m = provisionable_mock();
-        let tools = MockTools { exists: true, ..Default::default() };
+        let tools = MockTools {
+            exists: true,
+            ..Default::default()
+        };
         let s = settings();
         let mut log = Vec::new();
-        let id = provision(&m, &tools, &s, false, 1000, &mut log).unwrap();
+        let id = provision(&m, &tools, &s, false, &mut log).unwrap();
         assert_eq!(id, "i-9");
 
         let spec = m.run_spec.borrow();
@@ -427,7 +572,9 @@ mod tests {
         assert_eq!(spec.security_group, "sg-new");
         assert!(spec.tags.contains(&("Name".into(), "nixos-web".into())));
         assert!(spec.tags.contains(&("Project".into(), "proj".into())));
-        assert!(spec.tags.contains(&("ManagedBy".into(), MANAGED_BY.into())));
+        assert!(spec
+            .tags
+            .contains(&("ManagedBy".into(), crate::config::MANAGED_BY.into())));
 
         let auth = m.authorized.borrow();
         assert!(auth.contains(&("tcp".into(), 22)));
@@ -436,13 +583,117 @@ mod tests {
     }
 
     #[test]
+    fn provision_launches_at_provisioning_type() {
+        let m = provisionable_mock();
+        let tools = MockTools {
+            exists: true,
+            ..Default::default()
+        };
+        let s = Settings {
+            instance_type: "t3.micro".into(),
+            provisioning_instance_type: "t3.small".into(),
+            ..settings()
+        };
+        let mut log = Vec::new();
+        provision(&m, &tools, &s, false, &mut log).unwrap();
+        let spec = m.run_spec.borrow();
+        let spec = spec.as_ref().expect("run_instance should have been called");
+        assert_eq!(spec.instance_type, "t3.small");
+    }
+
+    #[test]
+    fn ensure_instance_type_noop_when_already_correct() {
+        let m = MockEc2 {
+            instance: Instance {
+                state: "running".into(),
+                instance_type: "t3.small".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut log = Vec::new();
+        ensure_instance_type(&m, "i-1", "t3.small", &mut log).unwrap();
+        assert!(
+            m.ops.borrow().is_empty(),
+            "no AWS calls expected: {:?}",
+            m.ops.borrow()
+        );
+    }
+
+    #[test]
+    fn ensure_instance_type_resizes() {
+        let m = MockEc2 {
+            instance: Instance {
+                state: "running".into(),
+                instance_type: "t3.micro".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut log = Vec::new();
+        ensure_instance_type(&m, "i-1", "t3.small", &mut log).unwrap();
+        assert_eq!(
+            &*m.ops.borrow(),
+            &[
+                "stop".to_string(),
+                "wait_stopped".to_string(),
+                "modify:t3.small".to_string(),
+                "start".to_string(),
+                "wait_running".to_string(),
+                "wait_status_ok".to_string(),
+            ]
+        );
+        assert_eq!(
+            &*m.modified.borrow(),
+            &[("i-1".to_string(), "t3.small".to_string())]
+        );
+    }
+
+    #[test]
+    fn ensure_instance_type_starts_stopped_instance() {
+        let m = MockEc2 {
+            instance: Instance {
+                state: "stopped".into(),
+                instance_type: "t3.small".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut log = Vec::new();
+        ensure_instance_type(&m, "i-1", "t3.small", &mut log).unwrap();
+        assert!(
+            !m.ops.borrow().contains(&"stop".to_string()),
+            "must not stop a stopped instance"
+        );
+        assert!(
+            m.modified.borrow().is_empty(),
+            "type already correct, no modify"
+        );
+        assert_eq!(
+            &*m.ops.borrow(),
+            &[
+                "wait_stopped".to_string(),
+                "start".to_string(),
+                "wait_running".to_string(),
+                "wait_status_ok".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn provision_reuses_existing_instance() {
-        let m = MockEc2 { find: Some("i-1".into()), ..Default::default() };
+        let m = MockEc2 {
+            find: Some("i-1".into()),
+            ..Default::default()
+        };
         let tools = MockTools::default();
         let mut log = Vec::new();
-        let id = provision(&m, &tools, &settings(), false, 1000, &mut log).unwrap();
+        let id = provision(&m, &tools, &settings(), false, &mut log).unwrap();
         assert_eq!(id, "i-1");
-        assert!(m.run_spec.borrow().is_none(), "must not launch a second instance");
+        assert!(
+            m.run_spec.borrow().is_none(),
+            "must not launch a second instance"
+        );
         assert!(m.terminated.borrow().is_empty());
     }
 
@@ -456,9 +707,12 @@ mod tests {
             ami: "ami-1".into(),
             ..Default::default()
         };
-        let tools = MockTools { exists: true, ..Default::default() };
+        let tools = MockTools {
+            exists: true,
+            ..Default::default()
+        };
         let mut log = Vec::new();
-        let id = provision(&m, &tools, &settings(), true, 1000, &mut log).unwrap();
+        let id = provision(&m, &tools, &settings(), true, &mut log).unwrap();
         assert_eq!(id, "i-2");
         assert_eq!(&*m.terminated.borrow(), &["i-1".to_string()]);
         assert!(m.run_spec.borrow().is_some());
@@ -468,70 +722,48 @@ mod tests {
     fn provision_generates_and_imports_key_when_missing() {
         let mut m = provisionable_mock();
         m.key_exists_aws = false;
-        let tools = MockTools { exists: false, ..Default::default() };
+        let tools = MockTools {
+            exists: false,
+            ..Default::default()
+        };
         let mut log = Vec::new();
-        provision(&m, &tools, &settings(), false, 1000, &mut log).unwrap();
+        provision(&m, &tools, &settings(), false, &mut log).unwrap();
         assert_eq!(tools.generated.borrow().len(), 1);
         assert_eq!(&*m.imported.borrow(), &["nixos-web".to_string()]);
     }
 
     #[test]
-    fn provision_sets_ttl_tags() {
-        let m = provisionable_mock();
-        let tools = MockTools { exists: true, ..Default::default() };
-        let s = Settings { ttl: Some("8h".into()), ..settings() };
-        let mut log = Vec::new();
-        provision(&m, &tools, &s, false, 1000, &mut log).unwrap();
-        let spec = m.run_spec.borrow();
-        let spec = spec.as_ref().unwrap();
-        assert!(spec.tags.contains(&("DestroyAfter".into(), "29800".into())));
-    }
-
-    #[test]
-    fn destroy_all_releases_and_deletes() {
+    fn destroy_all_deletes_sg_and_key() {
         let m = MockEc2 {
             find: Some("i-1".into()),
-            eips: vec!["eip-1".into()],
             ..Default::default()
         };
         let mut log = Vec::new();
         destroy(&m, &settings(), true, &mut log).unwrap();
         assert_eq!(&*m.terminated.borrow(), &["i-1".to_string()]);
-        assert_eq!(&*m.released.borrow(), &["eip-1".to_string()]);
         assert_eq!(&*m.deleted_sg.borrow(), &["nixos-web-sg".to_string()]);
         assert_eq!(&*m.deleted_key.borrow(), &["nixos-web".to_string()]);
     }
 
     #[test]
     fn destroy_without_all_leaves_resources() {
-        let m = MockEc2 { find: Some("i-1".into()), eips: vec!["eip-1".into()], ..Default::default() };
+        let m = MockEc2 {
+            find: Some("i-1".into()),
+            ..Default::default()
+        };
         let mut log = Vec::new();
         destroy(&m, &settings(), false, &mut log).unwrap();
-        assert!(m.released.borrow().is_empty());
         assert!(m.deleted_sg.borrow().is_empty());
         assert!(m.deleted_key.borrow().is_empty());
     }
 
     #[test]
-    fn gc_terminates_only_expired() {
-        let m = MockEc2 {
-            managed: vec![
-                Instance { id: "old".into(), destroy_after: Some(1), ..Default::default() },
-                Instance { id: "new".into(), destroy_after: Some(9999), ..Default::default() },
-                Instance { id: "none".into(), destroy_after: None, ..Default::default() },
-            ],
-            ..Default::default()
-        };
-        let mut log = Vec::new();
-        let n = gc(&m, Some("proj"), 1000, &mut log).unwrap();
-        assert_eq!(n, 1);
-        assert_eq!(&*m.terminated.borrow(), &["old".to_string()]);
-    }
-
-    #[test]
     fn install_args_include_flake_and_target() {
         let args = install_args(&settings(), "1.2.3.4");
-        assert!(args.contains(&"github:nix-community/nixos-anywhere/8a02f36fb0e1451749e83d867dd3ab41ce8ef230".to_string()));
+        assert!(args.contains(
+            &"github:nix-community/nixos-anywhere/8a02f36fb0e1451749e83d867dd3ab41ce8ef230"
+                .to_string()
+        ));
         assert!(args.contains(&".#web".to_string()));
         assert!(args.contains(&"ec2-user@1.2.3.4".to_string()));
         assert!(args.windows(2).any(|w| w == ["-i", "/keys/k"]));
@@ -548,13 +780,120 @@ mod tests {
         assert!(calls[0].1.contains(&"/work/".to_string()));
         assert!(calls[0].1.contains(&"root@host:/root/proj/".to_string()));
         assert!(calls[1].1.contains(&"root@host".to_string()));
-        assert!(calls[1].1.iter().any(|a| a.contains("nixos-rebuild switch --flake '/root/proj#web'")));
+        assert!(calls[1]
+            .1
+            .iter()
+            .any(|a| a.contains("nixos-rebuild switch --flake '/root/proj#web'")));
+    }
+
+    #[test]
+    fn finds_local_flake_inputs() {
+        let dir = std::env::temp_dir().join(format!("ec2-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("flake.lock"),
+            r#"{
+              "nodes": {
+                "root": { "inputs": { "ec2": "ec2", "nixpkgs": "nixpkgs" } },
+                "ec2": { "locked": { "type": "path", "path": "../tool" } },
+                "nixpkgs": { "locked": { "type": "github", "owner": "NixOS" } }
+              },
+              "root": "root",
+              "version": 7
+            }"#,
+        )
+        .unwrap();
+        let inputs = local_flake_inputs(&dir).unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].0, "ec2");
+        assert_eq!(inputs[0].1, dir.join("../tool"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn deploy_syncs_local_inputs_and_overrides_them() {
+        let dir = std::env::temp_dir().join(format!("ec2-deploy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tool")).unwrap();
+        std::fs::write(
+            dir.join("flake.lock"),
+            r#"{
+              "nodes": {
+                "root": { "inputs": { "ec2": "ec2" } },
+                "ec2": { "locked": { "type": "path", "path": "tool" } }
+              },
+              "root": "root",
+              "version": 7
+            }"#,
+        )
+        .unwrap();
+        let r = RecRunner::default();
+        deploy(&r, &settings(), "host", &dir).unwrap();
+        let calls = r.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "rsync");
+        assert!(
+            calls[0].1.iter().any(|a| a.as_str() == ".ec2-inputs"),
+            "tree sync must not --delete .ec2-inputs"
+        );
+        assert_eq!(calls[1].0, "rsync"); // the local input
+        assert!(
+            calls[1].1.contains(&"--mkpath".to_string()),
+            "input rsync needs --mkpath"
+        );
+        assert!(calls[1]
+            .1
+            .contains(&"root@host:/root/proj/.ec2-inputs/ec2/".to_string()));
+        assert_eq!(calls[2].0, "ssh");
+        assert!(calls[2]
+            .1
+            .iter()
+            .any(|a| a.contains("--override-input ec2 path:/root/proj/.ec2-inputs/ec2")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn key_args_uses_ssh_key_when_set() {
+        assert_eq!(
+            key_args(&settings()),
+            vec!["-i".to_string(), "/keys/k".to_string()]
+        );
+    }
+
+    #[test]
+    fn key_args_falls_back_to_generated_key() {
+        // Simulates `provision` having generated the key in this same run:
+        // `ssh_key` is None but the default path now exists on disk.
+        let path = std::env::temp_dir().join(format!("ec2-key-{}", std::process::id()));
+        std::fs::write(&path, b"key").unwrap();
+        let s = Settings {
+            ssh_key: None,
+            key_path: path.clone(),
+            ..settings()
+        };
+        assert_eq!(
+            key_args(&s),
+            vec!["-i".to_string(), path.display().to_string()]
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn key_args_empty_when_no_key() {
+        let s = Settings {
+            ssh_key: None,
+            key_path: PathBuf::from("/nonexistent/ec2-key"),
+            ..settings()
+        };
+        assert!(key_args(&s).is_empty());
     }
 
     #[test]
     fn resolve_host_prefers_explicit_address() {
         let m = MockEc2::default();
-        let s = Settings { address: Some("my.host".into()), ..settings() };
+        let s = Settings {
+            address: Some("my.host".into()),
+            ..settings()
+        };
         assert_eq!(resolve_host(&m, &s).unwrap(), "my.host");
     }
 }

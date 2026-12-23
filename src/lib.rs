@@ -2,60 +2,24 @@ pub mod app;
 pub mod aws;
 pub mod cli;
 pub mod config;
-pub mod duration;
 pub mod error;
 pub mod flake;
 pub mod tools;
 
 use crate::error::{bail, Context, Result};
-use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::Path;
-use std::process::Command as ProcCommand;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use cli::{Cli, Command};
 use crate::aws::Ec2;
 use crate::flake::Flake;
 use crate::tools::{Runner, Tools};
+use cli::{Cli, Command};
 
-/// Load `.ec2.nix` via `nix eval --json --file`. A missing file is fine.
-fn load_file(path: &str) -> Result<config::FileConfig> {
-    if !Path::new(path).exists() {
-        return Ok(config::FileConfig::default());
-    }
-    let out = ProcCommand::new("nix")
-        .args(["eval", "--json", "--file", path])
-        .output()
-        .with_context(|| format!("failed to run 'nix eval --file {path}'"))?;
-    if !out.status.success() {
-        bail!("could not evaluate {path}: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    Ok(config::FileConfig::from_value(&value))
-}
-
-/// Default project name: the git root's directory name, else the cwd's.
+/// Default project name: the directory the flake is evaluated from.
 fn project_default() -> String {
-    if let Ok(out) = ProcCommand::new("git").args(["rev-parse", "--show-toplevel"]).output() {
-        if out.status.success() {
-            let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if let Some(name) = Path::new(&top).file_name() {
-                return name.to_string_lossy().into_owned();
-            }
-        }
-    }
     std::env::current_dir()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "ec2".to_string())
-}
-
-fn now_epoch() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn confirm_destructive(yes: bool, message: &str) -> Result<()> {
@@ -81,14 +45,11 @@ fn settings_json(s: &config::Settings) -> serde_json::Value {
         "region": s.region,
         "arch": s.arch,
         "instanceType": s.instance_type,
+        "provisioningInstanceType": s.provisioning_instance_type,
         "diskSizeGB": s.disk_gb,
-        "volumeType": s.volume_type,
         "targetUser": s.target_user,
         "keyName": s.key_name,
         "sshKey": s.ssh_key.as_ref().map(|p| p.display().to_string()),
-        "remoteDir": s.remote_dir,
-        "ttl": s.ttl,
-        "enableEip": s.enable_eip,
         "allowCidr": s.allow_cidr,
         "tcpPorts": s.tcp_ports,
         "udpPorts": s.udp_ports,
@@ -96,17 +57,14 @@ fn settings_json(s: &config::Settings) -> serde_json::Value {
 }
 
 pub fn run(cli: Cli) -> Result<()> {
-    let file = load_file(&cli.file)?;
-    let env: BTreeMap<String, String> = std::env::vars().collect();
     let flake = flake::NixFlake::default();
     let home = tools::LocalTools.home_dir();
-    let s = config::resolve(&cli.overrides(), &file, &env, &flake, &project_default(), &home)?;
+    let s = config::resolve(&cli.overrides(), &flake, &project_default(), &home)?;
 
     let ec2 = aws::AwsCli::new(s.region.clone());
     let runner = tools::ProcessRunner;
     let local = tools::LocalTools;
     let mut log = io::stderr();
-    let now = now_epoch();
 
     // Commands that touch neither AWS nor SSH.
     match &cli.command {
@@ -126,24 +84,49 @@ pub fn run(cli: Cli) -> Result<()> {
 
     match &cli.command {
         Command::Up => {
-            app::provision(&ec2, &local, &s, cli.recreate, now, &mut log)?;
+            let id = app::provision(&ec2, &local, &s, cli.recreate, &mut log)?;
+            // Install on a box with enough RAM for kexec + the remote build,
+            // then shrink to the runtime type. `--address` hosts are skipped:
+            // the caller owns them.
+            if s.address.is_none() {
+                app::ensure_instance_type(&ec2, &id, &s.provisioning_instance_type, &mut log)?;
+            }
             let host = app::resolve_host(&ec2, &s)?;
             confirm_destructive(
                 cli.yes,
                 &format!("About to WIPE the disk on {}@{host}", s.target_user),
             )?;
             app::install(&runner, &s, &host)?;
+            if s.address.is_none() {
+                app::ensure_instance_type(&ec2, &id, &s.instance_type, &mut log)?;
+            }
         }
         Command::Provision => {
-            app::provision(&ec2, &local, &s, cli.recreate, now, &mut log)?;
+            // Deliberately leaves the box at the provisioning type, so a
+            // following `install` does not have to resize up first.
+            app::provision(&ec2, &local, &s, cli.recreate, &mut log)?;
         }
         Command::Install => {
+            let id = if s.address.is_none() {
+                Some(
+                    ec2.find_instance_by_name(&s.name)?
+                        .context("no instance; run 'ec2 up' first")?,
+                )
+            } else {
+                None
+            };
+            if let Some(id) = &id {
+                app::ensure_instance_type(&ec2, id, &s.provisioning_instance_type, &mut log)?;
+            }
             let host = app::resolve_host(&ec2, &s)?;
             confirm_destructive(
                 cli.yes,
                 &format!("About to WIPE the disk on {}@{host}", s.target_user),
             )?;
             app::install(&runner, &s, &host)?;
+            if let Some(id) = &id {
+                app::ensure_instance_type(&ec2, id, &s.instance_type, &mut log)?;
+            }
         }
         Command::Deploy => {
             let host = app::resolve_host(&ec2, &s)?;
@@ -154,7 +137,7 @@ pub fn run(cli: Cli) -> Result<()> {
             let host = app::resolve_host(&ec2, &s)?;
             let mut args = app::key_args(&s);
             args.push(format!("root@{host}"));
-            runner.run("ssh", &args)?;
+            runner.run(&app::ssh_program(), &args)?;
         }
         Command::Host { ip } => {
             let id = ec2
@@ -167,28 +150,23 @@ pub fn run(cli: Cli) -> Result<()> {
                 println!("{}", inst.host().unwrap_or_default());
             }
         }
-        Command::Status => {
-            match ec2.find_instance_by_name(&s.name)? {
-                None => eprintln!(">> No instance named '{}'.", s.name),
-                Some(id) => {
-                    let i = ec2.get_instance(&id)?;
-                    println!(
-                        "id:    {}\ntype:  {}\nstate: {}\nhost:  {}\nip:    {}\nttl:   {}",
-                        i.id,
-                        i.instance_type,
-                        i.state,
-                        i.public_dns.unwrap_or_default(),
-                        i.public_ip.unwrap_or_default(),
-                        i.ttl.unwrap_or_else(|| "none".to_string()),
-                    );
-                }
+        Command::Status => match ec2.find_instance_by_name(&s.name)? {
+            None => eprintln!(">> No instance named '{}'.", s.name),
+            Some(id) => {
+                let i = ec2.get_instance(&id)?;
+                println!(
+                    "id:    {}\ntype:  {}\nstate: {}\nhost:  {}\nip:    {}",
+                    i.id,
+                    i.instance_type,
+                    i.state,
+                    i.public_dns.unwrap_or_default(),
+                    i.public_ip.unwrap_or_default(),
+                );
             }
-        }
+        },
         Command::List => {
             for i in ec2.list_managed(config::MANAGED_BY, Some(&s.project))? {
-                let host = i.host().unwrap_or("-").to_string();
-                let ttl = i.ttl.clone().unwrap_or_else(|| "-".to_string());
-                println!("{}\t{}\t{}\t{}", i.id, i.state, host, ttl);
+                println!("{}\t{}\t{}", i.id, i.state, i.host().unwrap_or("-"));
             }
         }
         Command::Destroy { all } => {
@@ -198,9 +176,6 @@ pub fn run(cli: Cli) -> Result<()> {
             } else {
                 app::destroy(&ec2, &s, *all, &mut log)?;
             }
-        }
-        Command::Gc => {
-            app::gc(&ec2, Some(&s.project), now, &mut log)?;
         }
         Command::Check | Command::Config => unreachable!("handled above"),
     }

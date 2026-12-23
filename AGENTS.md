@@ -7,6 +7,8 @@ usage lives in [`README.md`](./README.md).
 
 - A small Rust CLI, `ec2` (`src/`), that provisions + deploys NixOS flakes to
   AWS EC2 via `nixos-anywhere`.
+- [`module.nix`](./module.nix): the `ec2Host` NixOS options. Projects import it
+  via `nixosModules.ec2`, and the tool reads `config.ec2Host` with `nix eval`.
 - A Nix flake (`flake.nix`) that packages `ec2` and also builds the author's
   personal server (`configuration.nix`, `disk-config.nix`, …).
 
@@ -16,12 +18,14 @@ personal and is not part of the reusable surface.
 ## Build & test
 
 ```sh
-cargo test          # 35 unit tests + 3 CLI smoke tests
+cargo test          # 33 unit tests + 3 CLI smoke tests
 cargo clippy
 nix build .#ec2     # builds the wrapped binary and runs `cargo test` in checkPhase
 nix develop         # cargo, rustc, clippy, rustfmt, ec2
 ```
 
+- `Cargo.toml` optimizes the `dev` profile (`opt-level = 3`, no debug info), so
+  no unoptimized artefacts are ever produced.
 - `nix build .#ec2` is the authoritative check: it compiles the binary and runs
   the whole test suite in `checkPhase`.
 - The flake's source is a `lib.fileset` over `Cargo.toml`, `Cargo.lock`, `src/`
@@ -32,11 +36,12 @@ nix develop         # cargo, rustc, clippy, rustfmt, ec2
 ## Examples
 
 `examples/minimal` and `examples/rsvp` are standalone flakes showing the
-expected project shape (a `nixosConfigurations.<host>` + a `.ec2.nix`). Each has
-its own `flake.lock`. Validate them after changes with:
+expected project shape (a `nixosConfigurations.<host>` that imports
+`nixosModules.ec2` and sets `ec2Host`). They use a `path:../..` input for the
+tool and each has its own `flake.lock`. Validate them after changes with:
 
 ```sh
-nix eval --json ./examples/rsvp#nixosConfigurations.rsvp.config.networking.firewall.allowedTCPPorts
+nix eval --json ./examples/rsvp#nixosConfigurations.rsvp.config.ec2Host
 (cd examples/rsvp && nix run ../..#ec2 -- config)
 ```
 
@@ -53,8 +58,8 @@ Do **not** reintroduce:
 
 - `anyhow` — use `src/error.rs` (`Error`, `Result`, `Context`, `bail!`,
   `anyhow!`).
-- `serde`'s derive — `.ec2.nix` is parsed by hand in
-  `config::FileConfig::from_value`.
+- `serde`'s derive — the `config.ec2Host` JSON from `nix eval` is parsed by
+  hand in `config::Ec2Options::from_value`.
 - `tempfile` — was unused.
 
 Prefer `std`. If a new dependency is unavoidable, say why in the PR/commit.
@@ -63,8 +68,8 @@ Prefer `std`. If a new dependency is unavoidable, say why in the PR/commit.
 
 | Module | Responsibility |
 | --- | --- |
-| `src/config.rs` | `.ec2.nix` parsing, precedence, port/arch/tag derivation (pure, unit-tested). |
-| `src/duration.rs` | TTL parsing (`8h`, `2d`, …). |
+| `module.nix` | `ec2Host` NixOS options; the reusable config surface. |
+| `src/config.rs` | `ec2Host` parsing, precedence, port/arch/tag derivation (pure, unit-tested). |
 | `src/cli.rs` | clap-based argument parsing. |
 | `src/error.rs` | `Error`/`Result`/`Context` + `bail!`/`anyhow!` macros. |
 | `src/aws.rs` | `Ec2` trait + real `AwsCli` (shells out to `aws … --output json`). |
@@ -86,25 +91,66 @@ easy to get wrong:
 
 - reuse an existing instance vs create one;
 - `--recreate` terminating first;
+- launching at the provisioning type, then `ensure_instance_type` resizing
+  (stop → modify → start) or starting a stopped box;
 - generating + importing a missing SSH key;
-- TTL `DestroyAfter`/`Ttl` tags;
-- `destroy --all` releasing the EIP and deleting the SG/key pair;
-- `gc` terminating only expired instances;
+- `destroy --all` deleting the SG and key pair;
 - exact `nixos-anywhere` / rsync / ssh argument construction;
-- config precedence (CLI > env > `.ec2.nix` > defaults) and port/arch derivation.
+- config precedence (CLI > `ec2Host` > defaults) and port/arch derivation.
 
 CLI parsing is tested in `src/cli.rs`; `tests/cli_smoke.rs` exercises the real
 binary (`--help`, `--version`, unknown command).
 
 ## Gotchas
 
-- `AwsCli` relies on AWS emitting JSON and parses it with `serde_json`; don't
-  switch to text output/parsing.
+- `AwsCli::authorize_ingress` tolerates only `InvalidPermission.Duplicate`;
+  other errors (permissions, malformed CIDR) propagate. `run_instance_args` and
+  `authorize_ingress_args` are pure and unit-tested — keep the argv building
+  there so it can't regress untested.
+- The flake bundles OpenSSH only on Linux; on Darwin it uses the system `ssh`
+  so Apple-only `~/.ssh/config` options (`UseKeychain`) work. Don't add
+  `openssh` back unconditionally to the wrapper PATH. `EC2_SSH` overrides the
+  client ssh binary.
+- `AwsCli` shells out to `aws … --output json` and parses it with `serde_json`;
+  don't switch to text output/parsing.
+- The NixOS option namespace is `ec2Host`, **not** `ec2`: NixOS reserves `ec2`
+  for `amazon-options.nix` (`ec2.hvm`/`efi`/`zfs`), which is in the default
+  module list. Don't rename it without checking.
+- A flake that doesn't import `nixosModules.ec2` still works: `flake.ec2_options`
+  returns `{}` and `resolve` falls back to defaults.
+- `deploy` evaluates the flake on the target, so `flake.lock` `path:` inputs
+  would be unresolvable there. `app::local_flake_inputs` reads `flake.lock`,
+  rsyncs each local input to `<remoteDir>/.ec2-inputs/<name>` (with `--mkpath`,
+  which rsync needs to create the parent) and adds `--override-input <name>
+  path:…` to the remote rebuild. The tree sync excludes `.ec2-inputs` so its
+  `--delete` doesn't wipe it. Keep all of that in sync.
+- `deploy` rsyncs the whole working tree, including `hardware-configuration.nix`
+  (which `ec2 up` regenerated locally for the real disk). Don't run `deploy` from
+  a fresh clone before the first install — you'd push the stub.
 - TCP port 22 is always opened, even if the flake doesn't list it.
+- A tiny `instanceType` (e.g. `t3.micro`) cannot load the ~430 MiB NixOS
+  installer initrd, so the box is launched at `provisioningInstanceType`
+  (auto `t3.small`/`t4g.small`, 2 GiB) and resized to `instanceType` after the
+  install. The provisioning type **must share the runtime type's
+  architecture** — `modify-instance-attribute` cannot cross `t3` ↔ `t4g`; auto
+  guarantees a match, a hand-set mismatch fails at AWS.
+- `provision` deliberately leaves the box at the provisioning type so a later
+  `install` need not resize back up. `up` and `install` both end with
+  `app::ensure_instance_type(instanceType)`. Keep the resize logic in
+  `app::ensure_instance_type` (mock-tested) and the AWS argv in the pure
+  `aws::modify_instance_type_args`; the resize is a stop/start, so it changes
+  the ephemeral IP (fine for DDNS/ACME, gone with an Elastic IP).
 - Instances are matched and reused by their `Name` tag; project scoping for
-  `list`/`destroy`/`gc` is the `Project` tag.
-- The real `AwsCli` network layer has no automated tests (needs AWS). Its
-  command construction mirrors the previously-working bash version.
+  `list`/`destroy` is the `Project` tag.
+- `app::key_args` falls back to `settings.key_path` when it exists, so the key
+  `provision` just generated is used for the install in the same run. Keep that
+  fallback; without it the first `ec2 up` runs nixos-anywhere with no `-i`.
+- `flake::ec2_options` only treats the specific "attribute 'ec2Host' missing"
+  error as "module not imported"; every other eval error propagates. Don't go
+  back to ignoring all failures — a typo in `ec2Host` would silently become
+  defaults.
+- The live `AwsCli` network layer has no automated tests (needs AWS); its argv
+  is covered by the pure builders above.
 - `README.md` is operator-facing; put internals and dev notes here.
 
 ## Prior art / related tools

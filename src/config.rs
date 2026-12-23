@@ -1,87 +1,56 @@
 use crate::error::{bail, Result};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::duration::parse_duration;
 use crate::flake::Flake;
 
 pub const DEFAULT_REGION: &str = "us-east-2";
 pub const DEFAULT_INSTANCE_TYPE: &str = "t3.small";
+/// Smallest burstable types with enough RAM (~2 GiB) to kexec the ~430 MiB
+/// NixOS installer and build the closure on the remote box.
+pub const DEFAULT_PROVISIONING_X86: &str = "t3.small";
+pub const DEFAULT_PROVISIONING_ARM: &str = "t4g.small";
 pub const DEFAULT_DISK_GB: u32 = 30;
-pub const DEFAULT_VOLUME_TYPE: &str = "gp3";
 pub const DEFAULT_TARGET_USER: &str = "ec2-user";
-pub const DEFAULT_HW_CONFIG: &str = "./hardware-configuration.nix";
-pub const DEFAULT_ANYWHERE_REV: &str = "8a02f36fb0e1451749e83d867dd3ab41ce8ef230";
+pub const DEFAULT_ALLOW_CIDR: &str = "0.0.0.0/0";
+pub const VOLUME_TYPE: &str = "gp3";
+pub const HARDWARE_CONFIG: &str = "./hardware-configuration.nix";
+pub const NIXOS_ANYWHERE_REV: &str = "8a02f36fb0e1451749e83d867dd3ab41ce8ef230";
 pub const MANAGED_BY: &str = "nixos-ec2";
 
-/// The parsed contents of `.ec2.nix`. Every key is optional.
+/// The evaluated `config.ec2Host` attrset from the NixOS module in `module.nix`.
+/// Every field is optional, so a flake that does not import the module still
+/// works with the built-in defaults below.
 #[derive(Debug, Default)]
-pub struct FileConfig {
+pub struct Ec2Options {
     pub project: Option<String>,
-    pub host: Option<String>,
     pub name: Option<String>,
     pub region: Option<String>,
     pub instance_type: Option<String>,
+    pub provisioning_instance_type: Option<String>,
     pub disk_size_gb: Option<u32>,
-    pub volume_type: Option<String>,
-    pub target_user: Option<String>,
     pub ssh_key: Option<String>,
     pub key_name: Option<String>,
-    pub vpc_id: Option<String>,
-    pub subnet_id: Option<String>,
+    pub target_user: Option<String>,
     pub allow_cidr: Option<String>,
-    pub enable_eip: Option<bool>,
-    pub ports_tcp: Vec<u16>,
-    pub ports_udp: Vec<u16>,
-    pub ttl: Option<String>,
-    pub hardware_config: Option<String>,
-    pub nixos_anywhere_rev: Option<String>,
-    pub remote_dir: Option<String>,
-    pub ami_id: Option<String>,
-    pub ami_ssm_param: Option<String>,
-    pub extra_tags: Option<String>,
-    pub security_group_name: Option<String>,
 }
 
-impl FileConfig {
-    /// Build from the JSON produced by `nix eval --json --file .ec2.nix`.
-    /// Written by hand instead of deriving `serde::Deserialize` so the crate
-    /// does not pull in the proc-macro dependency tree.
+impl Ec2Options {
     pub fn from_value(v: &serde_json::Value) -> Self {
         let string = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
-        let number = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|n| n as u32);
-        let boolean = |k: &str| v.get(k).and_then(|x| x.as_bool());
-        let ports = |k: &str| -> Vec<u16> {
-            v.get(k)
-                .and_then(|x| x.as_array())
-                .map(|a| a.iter().filter_map(|n| n.as_u64()).map(|n| n as u16).collect())
-                .unwrap_or_default()
-        };
-        FileConfig {
+        Ec2Options {
             project: string("project"),
-            host: string("host"),
             name: string("name"),
             region: string("region"),
             instance_type: string("instanceType"),
-            disk_size_gb: number("diskSizeGB"),
-            volume_type: string("volumeType"),
-            target_user: string("targetUser"),
+            provisioning_instance_type: string("provisioningInstanceType"),
+            disk_size_gb: v
+                .get("diskSizeGB")
+                .and_then(|x| x.as_u64())
+                .map(|n| n as u32),
             ssh_key: string("sshKey"),
             key_name: string("keyName"),
-            vpc_id: string("vpcId"),
-            subnet_id: string("subnetId"),
+            target_user: string("targetUser"),
             allow_cidr: string("allowCidr"),
-            enable_eip: boolean("enableEip"),
-            ports_tcp: ports("portsTcp"),
-            ports_udp: ports("portsUdp"),
-            ttl: string("ttl"),
-            hardware_config: string("hardwareConfig"),
-            nixos_anywhere_rev: string("nixosAnywhereRev"),
-            remote_dir: string("remoteDir"),
-            ami_id: string("amiId"),
-            ami_ssm_param: string("amiSsmParam"),
-            extra_tags: string("extraTags"),
-            security_group_name: string("securityGroupName"),
         }
     }
 }
@@ -94,7 +63,8 @@ pub struct Overrides {
     pub name: Option<String>,
     pub project: Option<String>,
     pub region: Option<String>,
-    pub ttl: Option<String>,
+    pub instance_type: Option<String>,
+    pub provisioning_instance_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -105,51 +75,43 @@ pub struct Settings {
     pub region: String,
     pub arch: String,
     pub instance_type: String,
+    /// Type the box is launched as for the install, before resizing to
+    /// `instance_type`.
+    pub provisioning_instance_type: String,
     pub disk_gb: u32,
-    pub volume_type: String,
     pub target_user: String,
     /// Private key we will actually use, if one exists locally.
     pub ssh_key: Option<PathBuf>,
     /// Where a key would be generated if AWS has none.
     pub key_path: PathBuf,
     pub key_name: String,
-    pub vpc_id: Option<String>,
-    pub subnet_id: Option<String>,
     pub allow_cidr: String,
-    pub enable_eip: bool,
-    /// Includes 22, from the flake firewall + extras.
+    /// Includes 22, from the flake firewall.
     pub tcp_ports: Vec<u16>,
     pub udp_ports: Vec<u16>,
-    pub ttl: Option<String>,
-    pub hardware_config: Option<String>,
-    pub nixos_anywhere_rev: String,
-    pub remote_dir: String,
-    pub ami_id: Option<String>,
-    pub ami_ssm_param: String,
-    pub extra_tags: Vec<(String, String)>,
-    pub sg_name: String,
     pub address: Option<String>,
 }
 
-fn env_of(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
-    env.get(key).cloned().filter(|s| !s.is_empty())
-}
-
-/// First Some wins.
-fn first_of(a: Option<String>, b: Option<String>, c: Option<String>) -> Option<String> {
-    a.or(b).or(c)
-}
-
-fn pick(a: Option<String>, b: Option<String>, c: Option<String>, default: &str) -> String {
-    first_of(a, b, c).unwrap_or_else(|| default.to_string())
-}
-
-fn parse_bool(s: &str) -> Option<bool> {
-    match s.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
+impl Settings {
+    pub fn sg_name(&self) -> String {
+        format!("{}-sg", self.name)
     }
+
+    pub fn remote_dir(&self) -> String {
+        format!("/root/{}", self.project)
+    }
+
+    pub fn ami_ssm_param(&self) -> String {
+        format!(
+            "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-{}",
+            self.arch
+        )
+    }
+}
+
+/// CLI value wins, then the flake's `ec2` option, then the default.
+fn pick(cli: Option<String>, opt: Option<String>, default: &str) -> String {
+    cli.or(opt).unwrap_or_else(|| default.to_string())
 }
 
 /// Map a Nix system string to the EC2 AMI architecture name.
@@ -161,10 +123,22 @@ pub fn arch_for_system(system: &str) -> Result<&'static str> {
     }
 }
 
-/// Union of the flake's ports, the extra ports and the always-open ports,
-/// sorted and de-duplicated.
-pub fn merge_ports(flake: &[u16], extra: &[u16], always: &[u16]) -> Vec<u16> {
-    let mut v: Vec<u16> = flake.iter().chain(extra).chain(always).copied().collect();
+/// Default provisioning type for an EC2 arch name (from [`arch_for_system`]).
+/// Resizing cannot change architecture, so the provisioning type must match the
+/// runtime instance's family.
+pub fn auto_provisioning_type(arch: &str) -> Result<&'static str> {
+    match arch {
+        "x86_64" => Ok(DEFAULT_PROVISIONING_X86),
+        "arm64" => Ok(DEFAULT_PROVISIONING_ARM),
+        other => bail!(
+            "no default provisioning instance type for arch '{other}'; set ec2Host.provisioningInstanceType"
+        ),
+    }
+}
+
+/// Union, sorted and de-duplicated. Used to add the always-open ports.
+pub fn merge_ports(flake: &[u16], always: &[u16]) -> Vec<u16> {
+    let mut v: Vec<u16> = flake.iter().chain(always).copied().collect();
     v.sort_unstable();
     v.dedup();
     v
@@ -173,60 +147,32 @@ pub fn merge_ports(flake: &[u16], extra: &[u16], always: &[u16]) -> Vec<u16> {
 /// Turn an arbitrary project directory name into a safe AWS tag value.
 pub fn sanitize_project(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
-        .collect()
-}
-
-/// Parse `Key=Value,Key2=Value2` into a list of tags.
-pub fn parse_extra_tags(s: &str) -> Vec<(String, String)> {
-    s.split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(|p| match p.split_once('=') {
-            Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
-            None => (p.to_string(), String::new()),
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
         })
         .collect()
 }
 
-/// Build the full tag set for a new instance.
-pub fn build_tags(
-    name: &str,
-    project: &str,
-    ttl: Option<&str>,
-    now: i64,
-    extra: &[(String, String)],
-) -> Result<Vec<(String, String)>> {
-    let mut tags = vec![
+/// Build the tag set for a new instance.
+pub fn build_tags(name: &str, project: &str) -> Vec<(String, String)> {
+    vec![
         ("Name".to_string(), name.to_string()),
         ("Project".to_string(), project.to_string()),
         ("ManagedBy".to_string(), MANAGED_BY.to_string()),
-    ];
-    if let Some(ttl) = ttl {
-        let secs = parse_duration(ttl)?;
-        tags.push(("DestroyAfter".to_string(), (now + secs as i64).to_string()));
-        tags.push(("Ttl".to_string(), ttl.to_string()));
-    }
-    for (k, v) in extra {
-        tags.push((k.clone(), v.clone()));
-    }
-    Ok(tags)
+    ]
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn resolve(
     cli: &Overrides,
-    file: &FileConfig,
-    env: &BTreeMap<String, String>,
     flake: &dyn Flake,
     project_default: &str,
     home: &Path,
 ) -> Result<Settings> {
-    let host = match first_of(
-        cli.host_name.clone(),
-        env_of(env, "EC2_HOST_NAME"),
-        file.host.clone(),
-    ) {
+    let host = match cli.host_name.clone() {
         Some(h) => h,
         None => {
             let names = flake.config_names()?;
@@ -234,131 +180,61 @@ pub fn resolve(
                 1 => names.into_iter().next().unwrap(),
                 0 => bail!("no nixosConfigurations found in this flake"),
                 _ => bail!(
-                    "this flake has {} configurations; set 'host' in .ec2.nix or pass --host-name",
+                    "this flake has {} configurations; pass --host-name to choose one",
                     names.len()
                 ),
             }
         }
     };
 
-    let system = flake.host_system(&host)?.unwrap_or_default();
-    let arch = arch_for_system(&system)?;
+    let opts = Ec2Options::from_value(&flake.ec2_options(&host)?);
 
-    let tcp_ports = merge_ports(&flake.tcp_ports(&host)?, &file.ports_tcp, &[22]);
-    let udp_ports = merge_ports(&flake.udp_ports(&host)?, &file.ports_udp, &[]);
+    let arch = arch_for_system(&flake.host_system(&host)?.unwrap_or_default())?;
+    let tcp_ports = merge_ports(&flake.tcp_ports(&host)?, &[22]);
+    let udp_ports = merge_ports(&flake.udp_ports(&host)?, &[]);
 
     let project = sanitize_project(
-        &first_of(
-            cli.project.clone(),
-            env_of(env, "EC2_PROJECT"),
-            file.project.clone(),
-        )
-        .unwrap_or_else(|| project_default.to_string()),
+        &cli.project
+            .clone()
+            .or(opts.project)
+            .unwrap_or_else(|| project_default.to_string()),
+    );
+    let name = sanitize_project(
+        &cli.name
+            .clone()
+            .or(opts.name)
+            .unwrap_or_else(|| format!("{project}-{host}")),
     );
 
-    let name = first_of(cli.name.clone(), env_of(env, "EC2_NAME"), file.name.clone())
-        .unwrap_or_else(|| format!("{project}-{host}"));
-
-    let region = pick(
-        cli.region.clone(),
-        env_of(env, "EC2_REGION"),
-        file.region.clone(),
-        DEFAULT_REGION,
-    );
-
+    let region = pick(cli.region.clone(), opts.region, DEFAULT_REGION);
     let instance_type = pick(
-        None,
-        env_of(env, "EC2_INSTANCE_TYPE"),
-        file.instance_type.clone(),
+        cli.instance_type.clone(),
+        opts.instance_type,
         DEFAULT_INSTANCE_TYPE,
     );
+    // Provisioning type: an explicit choice (CLI > flake) or auto by arch.
+    let provisioning_instance_type = match cli
+        .provisioning_instance_type
+        .clone()
+        .or(opts.provisioning_instance_type)
+    {
+        Some(t) => t,
+        None => auto_provisioning_type(arch)?.to_string(),
+    };
+    let disk_gb = opts.disk_size_gb.unwrap_or(DEFAULT_DISK_GB);
+    let target_user = opts
+        .target_user
+        .unwrap_or_else(|| DEFAULT_TARGET_USER.to_string());
+    let allow_cidr = opts
+        .allow_cidr
+        .unwrap_or_else(|| DEFAULT_ALLOW_CIDR.to_string());
 
-    let disk_gb = env_of(env, "EC2_DISK_GB")
-        .and_then(|s| s.parse::<u32>().ok())
-        .or(file.disk_size_gb)
-        .unwrap_or(DEFAULT_DISK_GB);
-
-    let volume_type = pick(
-        None,
-        env_of(env, "EC2_VOLUME_TYPE"),
-        file.volume_type.clone(),
-        DEFAULT_VOLUME_TYPE,
-    );
-
-    let target_user = pick(
-        None,
-        env_of(env, "EC2_TARGET_USER"),
-        file.target_user.clone(),
-        DEFAULT_TARGET_USER,
-    );
-
-    let hardware_config = first_of(
-        env_of(env, "EC2_HW_CONFIG"),
-        file.hardware_config.clone(),
-        Some(DEFAULT_HW_CONFIG.to_string()),
-    )
-    .filter(|s| !s.is_empty());
-
-    let nixos_anywhere_rev = pick(
-        None,
-        env_of(env, "EC2_ANYWHERE_REV"),
-        file.nixos_anywhere_rev.clone(),
-        DEFAULT_ANYWHERE_REV,
-    );
-
-    let remote_dir = pick(
-        None,
-        env_of(env, "EC2_REMOTE_DIR"),
-        file.remote_dir.clone(),
-        &format!("/root/{project}"),
-    );
-
-    let vpc_id = first_of(env_of(env, "EC2_VPC_ID"), file.vpc_id.clone(), None);
-    let subnet_id = first_of(env_of(env, "EC2_SUBNET_ID"), file.subnet_id.clone(), None);
-
-    let allow_cidr = pick(
-        None,
-        env_of(env, "EC2_ALLOW_CIDR"),
-        file.allow_cidr.clone(),
-        "0.0.0.0/0",
-    );
-
-    let enable_eip = env_of(env, "EC2_ENABLE_EIP")
-        .and_then(|s| parse_bool(&s))
-        .or(file.enable_eip)
-        .unwrap_or(false);
-
-    let ami_id = first_of(env_of(env, "EC2_AMI_ID"), file.ami_id.clone(), None);
-    let ami_ssm_param = pick(
-        None,
-        env_of(env, "EC2_AMI_SSM_PARAM"),
-        file.ami_ssm_param.clone(),
-        &format!("/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-{arch}"),
-    );
-
-    let ttl = first_of(cli.ttl.clone(), env_of(env, "EC2_TTL"), file.ttl.clone());
-    if let Some(t) = &ttl {
-        parse_duration(t)?; // fail early on a bad duration
-    }
-
-    let key_name = first_of(env_of(env, "EC2_KEY_NAME"), file.key_name.clone(), None)
-        .unwrap_or_else(|| name.clone());
+    let key_name = opts.key_name.unwrap_or_else(|| name.clone());
     let key_path = home.join(".ssh").join(&key_name);
-    let ssh_key = first_of(
-        env_of(env, "EC2_SSH_KEY"),
-        file.ssh_key.clone(),
-        if key_path.exists() { Some(key_path.display().to_string()) } else { None },
-    )
-    .map(PathBuf::from);
-
-    let sg_name = pick(
-        None,
-        env_of(env, "EC2_SECURITY_GROUP_NAME"),
-        file.security_group_name.clone(),
-        &format!("{name}-sg"),
-    );
-
-    let address = first_of(cli.address.clone(), env_of(env, "EC2_ADDRESS"), None);
+    let ssh_key = opts
+        .ssh_key
+        .map(PathBuf::from)
+        .or_else(|| key_path.exists().then(|| key_path.clone()));
 
     Ok(Settings {
         project,
@@ -367,27 +243,16 @@ pub fn resolve(
         region,
         arch: arch.to_string(),
         instance_type,
+        provisioning_instance_type,
         disk_gb,
-        volume_type,
         target_user,
         ssh_key,
         key_path,
         key_name,
-        vpc_id,
-        subnet_id,
         allow_cidr,
-        enable_eip,
         tcp_ports,
         udp_ports,
-        ttl,
-        hardware_config,
-        nixos_anywhere_rev,
-        remote_dir,
-        ami_id,
-        ami_ssm_param,
-        extra_tags: parse_extra_tags(file.extra_tags.as_deref().unwrap_or("")),
-        sg_name,
-        address,
+        address: cli.address.clone(),
     })
 }
 
@@ -395,42 +260,75 @@ pub fn resolve(
 mod tests {
     use super::*;
     use crate::flake::FakeFlake;
-    use std::collections::BTreeMap;
 
-    fn flake() -> FakeFlake {
+    fn flake(ec2: serde_json::Value) -> FakeFlake {
         FakeFlake {
             hosts: vec!["web".into()],
             system: Some("x86_64-linux".into()),
             tcp: vec![80, 443],
             udp: vec![51820],
+            ec2,
         }
     }
 
-    fn resolve_with(
-        cli: Overrides,
-        file: FileConfig,
-        env: &[(&str, &str)],
-    ) -> Result<Settings> {
-        let env: BTreeMap<String, String> =
-            env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let home = Path::new("/home/tester");
-        resolve(&cli, &file, &env, &flake(), "nixos-ec2", home)
+    fn resolve_with(cli: Overrides, ec2: serde_json::Value) -> Result<Settings> {
+        resolve(&cli, &flake(ec2), "nixos-ec2", Path::new("/home/tester"))
     }
 
     #[test]
     fn derives_arch_ports_and_defaults() {
-        let s = resolve_with(Overrides::default(), FileConfig::default(), &[]).unwrap();
+        let s = resolve_with(Overrides::default(), serde_json::json!({})).unwrap();
         assert_eq!(s.host, "web");
         assert_eq!(s.arch, "x86_64");
         assert_eq!(s.project, "nixos-ec2");
         assert_eq!(s.name, "nixos-ec2-web");
         assert_eq!(s.region, DEFAULT_REGION);
-        // 22 is always present, union with the flake's ports, sorted.
-        assert_eq!(s.tcp_ports, vec![22, 80, 443]);
+        assert_eq!(s.instance_type, DEFAULT_INSTANCE_TYPE);
+        // Auto by arch: x86_64 -> t3.small.
+        assert_eq!(s.provisioning_instance_type, DEFAULT_PROVISIONING_X86);
+        assert_eq!(s.tcp_ports, vec![22, 80, 443]); // 22 always present, sorted
         assert_eq!(s.udp_ports, vec![51820]);
-        assert_eq!(s.ami_ssm_param, "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64");
-        assert_eq!(s.sg_name, "nixos-ec2-web-sg");
-        assert!(!s.enable_eip);
+        assert_eq!(s.sg_name(), "nixos-ec2-web-sg");
+        assert_eq!(s.remote_dir(), "/root/nixos-ec2");
+        assert!(s.ami_ssm_param().ends_with("x86_64"));
+    }
+
+    #[test]
+    fn reads_options_from_the_flake() {
+        let s = resolve_with(
+            Overrides::default(),
+            serde_json::json!({
+                "project": "rsvp",
+                "name": "rsvp-prod",
+                "instanceType": "t3.micro",
+                "diskSizeGB": 20,
+                "targetUser": "ubuntu",
+                "allowCidr": "10.0.0.0/8"
+            }),
+        )
+        .unwrap();
+        assert_eq!(s.project, "rsvp");
+        assert_eq!(s.name, "rsvp-prod");
+        assert_eq!(s.instance_type, "t3.micro");
+        assert_eq!(s.disk_gb, 20);
+        assert_eq!(s.target_user, "ubuntu");
+        assert_eq!(s.allow_cidr, "10.0.0.0/8");
+    }
+
+    #[test]
+    fn cli_overrides_flake_options() {
+        let cli = Overrides {
+            instance_type: Some("c5.large".into()),
+            region: Some("eu-west-1".into()),
+            ..Default::default()
+        };
+        let s = resolve_with(
+            cli,
+            serde_json::json!({ "instanceType": "t3.micro", "region": "us-east-2" }),
+        )
+        .unwrap();
+        assert_eq!(s.instance_type, "c5.large");
+        assert_eq!(s.region, "eu-west-1");
     }
 
     #[test]
@@ -438,48 +336,51 @@ mod tests {
         let f = FakeFlake {
             hosts: vec!["web".into()],
             system: Some("aarch64-linux".into()),
-            tcp: vec![],
-            udp: vec![],
+            ..Default::default()
         };
-        let s = resolve(
-            &Overrides::default(),
-            &FileConfig::default(),
-            &BTreeMap::new(),
-            &f,
-            "p",
-            Path::new("/home/t"),
+        let s = resolve(&Overrides::default(), &f, "p", Path::new("/home/t")).unwrap();
+        assert_eq!(s.arch, "arm64");
+        assert!(s.ami_ssm_param().ends_with("-arm64"));
+        assert_eq!(s.provisioning_instance_type, DEFAULT_PROVISIONING_ARM);
+    }
+
+    #[test]
+    fn auto_provisioning_type_by_arch() {
+        assert_eq!(auto_provisioning_type("x86_64").unwrap(), "t3.small");
+        assert_eq!(auto_provisioning_type("arm64").unwrap(), "t4g.small");
+        assert!(auto_provisioning_type("riscv64").is_err());
+    }
+
+    #[test]
+    fn provisioning_type_precedence() {
+        // Flake option beats auto.
+        let s = resolve_with(
+            Overrides::default(),
+            serde_json::json!({ "provisioningInstanceType": "t3.medium" }),
         )
         .unwrap();
-        assert_eq!(s.arch, "arm64");
-        assert!(s.ami_ssm_param.ends_with("-arm64"));
-    }
+        assert_eq!(s.provisioning_instance_type, "t3.medium");
 
-    #[test]
-    fn precedence_is_cli_then_env_then_file() {
-        let file = FileConfig {
-            region: Some("eu-west-1".into()),
-            instance_type: Some("m5.large".into()),
-            ..Default::default()
-        };
+        // CLI beats the flake option.
         let cli = Overrides {
-            region: Some("us-west-2".into()),
+            provisioning_instance_type: Some("m5.large".into()),
             ..Default::default()
         };
-        let s = resolve_with(cli, file, &[("EC2_INSTANCE_TYPE", "c5.large")]).unwrap();
-        assert_eq!(s.region, "us-west-2"); // CLI beats file
-        assert_eq!(s.instance_type, "c5.large"); // env beats file
-    }
+        let s = resolve_with(
+            cli,
+            serde_json::json!({ "provisioningInstanceType": "t3.medium" }),
+        )
+        .unwrap();
+        assert_eq!(s.provisioning_instance_type, "m5.large");
 
-    #[test]
-    fn extra_ports_merge() {
-        let file = FileConfig {
-            ports_tcp: vec![5432, 80],
-            ports_udp: vec![51820, 123],
+        // The runtime type is independent of the provisioning type.
+        let cli = Overrides {
+            instance_type: Some("t3.micro".into()),
             ..Default::default()
         };
-        let s = resolve_with(Overrides::default(), file, &[]).unwrap();
-        assert_eq!(s.tcp_ports, vec![22, 80, 443, 5432]);
-        assert_eq!(s.udp_ports, vec![123, 51820]);
+        let s = resolve_with(cli, serde_json::json!({})).unwrap();
+        assert_eq!(s.instance_type, "t3.micro");
+        assert_eq!(s.provisioning_instance_type, "t3.small");
     }
 
     #[test]
@@ -487,38 +388,10 @@ mod tests {
         let f = FakeFlake {
             hosts: vec!["a".into(), "b".into()],
             system: Some("x86_64-linux".into()),
-            tcp: vec![],
-            udp: vec![],
+            ..Default::default()
         };
-        let err = resolve(
-            &Overrides::default(),
-            &FileConfig::default(),
-            &BTreeMap::new(),
-            &f,
-            "p",
-            Path::new("/home/t"),
-        )
-        .unwrap_err();
+        let err = resolve(&Overrides::default(), &f, "p", Path::new("/home/t")).unwrap_err();
         assert!(err.to_string().contains("--host-name"));
-    }
-
-    #[test]
-    fn empty_hardware_config_disables_it() {
-        let file = FileConfig {
-            hardware_config: Some(String::new()),
-            ..Default::default()
-        };
-        let s = resolve_with(Overrides::default(), file, &[]).unwrap();
-        assert!(s.hardware_config.is_none());
-    }
-
-    #[test]
-    fn bad_ttl_is_rejected() {
-        let cli = Overrides {
-            ttl: Some("nope".into()),
-            ..Default::default()
-        };
-        assert!(resolve_with(cli, FileConfig::default(), &[]).is_err());
     }
 
     #[test]
@@ -527,53 +400,41 @@ mod tests {
     }
 
     #[test]
-    fn extra_tags_parse() {
-        assert_eq!(
-            parse_extra_tags("Owner=me,Project=web"),
-            vec![
-                ("Owner".to_string(), "me".to_string()),
-                ("Project".to_string(), "web".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn tags_include_managed_by_and_ttl_epoch() {
-        let tags = build_tags("box", "rsvp", Some("8h"), 1000, &[]).unwrap();
+    fn tags_include_name_project_and_managed_by() {
+        let tags = build_tags("box", "rsvp");
         assert!(tags.contains(&("Name".into(), "box".into())));
         assert!(tags.contains(&("Project".into(), "rsvp".into())));
         assert!(tags.contains(&("ManagedBy".into(), MANAGED_BY.into())));
-        assert!(tags.contains(&("DestroyAfter".into(), "29800".into())));
-        assert!(tags.contains(&("Ttl".into(), "8h".into())));
     }
 
     #[test]
-    fn merge_ports_dedups() {
-        assert_eq!(merge_ports(&[80, 22], &[22, 443], &[22]), vec![22, 80, 443]);
+    fn merge_ports_dedups_and_sorts() {
+        assert_eq!(merge_ports(&[80, 22], &[22]), vec![22, 80]);
     }
 
     #[test]
-    fn parses_ec2_nix_json() {
-        let v = serde_json::json!({
+    fn parses_ec2_options_json() {
+        let opts = Ec2Options::from_value(&serde_json::json!({
             "project": "rsvp",
             "instanceType": "t3.small",
             "diskSizeGB": 20,
-            "enableEip": true,
-            "portsTcp": [5432, 80]
-        });
-        let f = FileConfig::from_value(&v);
-        assert_eq!(f.project.as_deref(), Some("rsvp"));
-        assert_eq!(f.instance_type.as_deref(), Some("t3.small"));
-        assert_eq!(f.disk_size_gb, Some(20));
-        assert_eq!(f.enable_eip, Some(true));
-        assert_eq!(f.ports_tcp, vec![5432, 80]);
-        assert_eq!(f.host, None);
-    }
+            "sshKey": "/keys/k",
+            "targetUser": "ubuntu"
+        }));
+        assert_eq!(opts.project.as_deref(), Some("rsvp"));
+        assert_eq!(opts.instance_type.as_deref(), Some("t3.small"));
+        assert_eq!(opts.provisioning_instance_type.as_deref(), None);
+        assert_eq!(opts.disk_size_gb, Some(20));
+        assert_eq!(opts.ssh_key.as_deref(), Some("/keys/k"));
+        assert_eq!(opts.target_user.as_deref(), Some("ubuntu"));
+        assert_eq!(opts.region, None);
 
-    #[test]
-    fn missing_keys_default_to_none() {
-        let f = FileConfig::from_value(&serde_json::json!({}));
-        assert_eq!(f.project, None);
-        assert!(f.ports_tcp.is_empty());
+        let with_provisioning = Ec2Options::from_value(&serde_json::json!({
+            "provisioningInstanceType": "t4g.small"
+        }));
+        assert_eq!(
+            with_provisioning.provisioning_instance_type.as_deref(),
+            Some("t4g.small")
+        );
     }
 }
