@@ -374,7 +374,7 @@ pub fn install_args(s: &Settings, host: &str) -> Vec<String> {
     a.push("--flake".to_string());
     a.push(format!(".#{}", s.host));
     a.push("--build-on".to_string());
-    a.push("remote".to_string());
+    a.push(s.build_on.clone());
     a.push("--generate-hardware-config".to_string());
     a.push("nixos-generate-config".to_string());
     a.push(HARDWARE_CONFIG.to_string());
@@ -693,7 +693,8 @@ mod tests {
             host: "web".into(),
             arch: "x86_64".into(),
             instance_type: "t3.small".into(),
-            provisioning_instance_type: "t3.small".into(),
+            provisioning_instance_type: "t3.medium".into(),
+            build_on: "remote".into(),
             tcp_ports: vec![22, 80, 443],
             udp_ports: vec![51820],
             ssh_key: Some(PathBuf::from("/keys/k")),
@@ -1084,6 +1085,16 @@ mod tests {
         assert!(args
             .windows(3)
             .any(|w| w == ["--option", "require-sigs", "false"]));
+    }
+
+    #[test]
+    fn install_args_respect_build_on() {
+        let s = Settings {
+            build_on: "local".into(),
+            ..settings()
+        };
+        let args = install_args(&s, "1.2.3.4");
+        assert!(args.windows(2).any(|w| w == ["--build-on", "local"]));
     }
 
     #[test]

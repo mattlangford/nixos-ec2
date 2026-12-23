@@ -7,8 +7,10 @@ pub const DEFAULT_REGION: &str = "us-east-2";
 pub const DEFAULT_INSTANCE_TYPE: &str = "t3.small";
 /// Smallest burstable types with enough RAM (~2 GiB) to kexec the ~430 MiB
 /// NixOS installer and build the closure on the remote box.
-pub const DEFAULT_PROVISIONING_X86: &str = "t3.small";
-pub const DEFAULT_PROVISIONING_ARM: &str = "t4g.small";
+pub const DEFAULT_PROVISIONING_X86: &str = "t3.medium";
+pub const DEFAULT_PROVISIONING_ARM: &str = "t4g.medium";
+/// Where nixos-anywhere builds the system (see `app::install_args`).
+pub const DEFAULT_BUILD_ON: &str = "remote";
 pub const DEFAULT_DISK_GB: u32 = 30;
 pub const DEFAULT_TARGET_USER: &str = "ec2-user";
 pub const DEFAULT_ALLOW_CIDR: &str = "0.0.0.0/0";
@@ -27,6 +29,7 @@ pub struct Ec2Options {
     pub region: Option<String>,
     pub instance_type: Option<String>,
     pub provisioning_instance_type: Option<String>,
+    pub build_on: Option<String>,
     pub disk_size_gb: Option<u32>,
     pub ssh_key: Option<String>,
     pub key_name: Option<String>,
@@ -55,6 +58,7 @@ impl Ec2Options {
             region: string("region"),
             instance_type: string("instanceType"),
             provisioning_instance_type: string("provisioningInstanceType"),
+            build_on: string("buildOn"),
             disk_size_gb,
             ssh_key: string("sshKey"),
             key_name: string("keyName"),
@@ -74,6 +78,7 @@ pub struct Overrides {
     pub region: Option<String>,
     pub instance_type: Option<String>,
     pub provisioning_instance_type: Option<String>,
+    pub build_on: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -87,6 +92,8 @@ pub struct Settings {
     /// Type the box is launched as for the install, before resizing to
     /// `instance_type`.
     pub provisioning_instance_type: String,
+    /// Where nixos-anywhere builds the system: `remote`, `local` or `auto`.
+    pub build_on: String,
     pub disk_gb: u32,
     pub target_user: String,
     /// Private key we will actually use, if one exists locally.
@@ -244,6 +251,7 @@ pub fn resolve(
         Some(t) => t,
         None => auto_provisioning_type(arch)?.to_string(),
     };
+    let build_on = pick(cli.build_on.clone(), opts.build_on, DEFAULT_BUILD_ON);
     let disk_gb = opts.disk_size_gb.unwrap_or(DEFAULT_DISK_GB);
     let target_user = opts
         .target_user
@@ -267,6 +275,7 @@ pub fn resolve(
         arch: arch.to_string(),
         instance_type,
         provisioning_instance_type,
+        build_on,
         disk_gb,
         target_user,
         ssh_key,
@@ -369,8 +378,8 @@ mod tests {
 
     #[test]
     fn auto_provisioning_type_by_arch() {
-        assert_eq!(auto_provisioning_type("x86_64").unwrap(), "t3.small");
-        assert_eq!(auto_provisioning_type("arm64").unwrap(), "t4g.small");
+        assert_eq!(auto_provisioning_type("x86_64").unwrap(), "t3.medium");
+        assert_eq!(auto_provisioning_type("arm64").unwrap(), "t4g.medium");
         assert!(auto_provisioning_type("riscv64").is_err());
     }
 
@@ -403,7 +412,7 @@ mod tests {
         };
         let s = resolve_with(cli, serde_json::json!({})).unwrap();
         assert_eq!(s.instance_type, "t3.micro");
-        assert_eq!(s.provisioning_instance_type, "t3.small");
+        assert_eq!(s.provisioning_instance_type, "t3.medium");
     }
 
     #[test]

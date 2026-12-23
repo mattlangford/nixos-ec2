@@ -36,9 +36,19 @@
       default = null;
       description = ''
         Instance type used while installing (kexec + remote build). `null` picks
-        a type with enough RAM for the flake's architecture (t3.small /
-        t4g.small). The instance is resized to `instanceType` once the install
-        finishes.
+        a type with enough RAM for the flake's architecture (t3.medium /
+        t4g.medium). The instance is resized to `instanceType` once the install
+        finishes. Raise it if the remote build runs out of memory.
+      '';
+    };
+
+    buildOn = lib.mkOption {
+      type = lib.types.enum [ "local" "remote" "auto" ];
+      default = "remote";
+      description = ''
+        Where nixos-anywhere builds the system: `remote` builds on the target
+        installer, `local` builds on this machine and copies the closure (use it
+        if the installer runs out of memory), `auto` lets nixos-anywhere decide.
       '';
     };
 

@@ -37,6 +37,12 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "TYPE")]
     pub provisioning_instance_type: Option<String>,
 
+    /// Where nixos-anywhere builds the system: remote (default), local, or auto.
+    /// Use `local` to build on this machine and copy the closure (avoids
+    /// out-of-memory deaths on a small installer).
+    #[arg(long, global = true, value_name = "WHEN")]
+    pub build_on: Option<String>,
+
     /// Print every external command (aws/nix/ssh/rsync) before running it.
     #[arg(short = 'v', long, global = true)]
     pub verbose: bool,
@@ -90,6 +96,7 @@ impl Cli {
             region: self.region.clone(),
             instance_type: self.instance_type.clone(),
             provisioning_instance_type: self.provisioning_instance_type.clone(),
+            build_on: self.build_on.clone(),
         }
     }
 }
@@ -157,6 +164,16 @@ mod tests {
     #[test]
     fn parses_provision() {
         assert_eq!(parse(&["ec2", "provision"]).command, Command::Provision);
+    }
+
+    #[test]
+    fn parses_build_on() {
+        assert_eq!(
+            parse(&["ec2", "--build-on", "local", "provision"])
+                .build_on
+                .as_deref(),
+            Some("local")
+        );
     }
 
     #[test]

@@ -46,6 +46,7 @@ fn settings_json(s: &config::Settings) -> serde_json::Value {
         "arch": s.arch,
         "instanceType": s.instance_type,
         "provisioningInstanceType": s.provisioning_instance_type,
+        "buildOn": s.build_on,
         "diskSizeGB": s.disk_gb,
         "targetUser": s.target_user,
         "keyName": s.key_name,

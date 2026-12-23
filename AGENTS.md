@@ -143,6 +143,14 @@ binary (`--help`, `--version`, unknown command).
   against `tcp_ports`/`udp_ports` + `allowCidr` and opens/closes the difference.
   Only the tool-named group is touched, and only single-port tcp/udp IPv4 rules
   (ranges, IPv6 and references are left alone).
+- The installer builds the system itself (`--build-on remote`, the default), so a
+  small provisioning instance can be OOM-killed mid-build — it dies with a bare
+  `SIGKILL` (ssh exit 247) and no clear message. `provisioningInstanceType`
+  defaults to `t3.medium`/`t4g.medium` (4 GB) for headroom; raise it, or set
+  `ec2Host.buildOn = "local"` (or `--build-on local`) to build on this machine
+  and copy the closure instead. `ec2Host.buildOn = "auto"` passes through to
+  nixos-anywhere. Changing the type and re-running `provision` resizes the
+  existing instance in place; `--recreate` is only for a fresh instance/disk.
 - nixos-anywhere's kexec download is noisy: on the target it runs `wget <url>
   -O- | tar -xv`, and the two streams interleave. `app::quiet_target_wget`
   (best-effort, before `app::install`) appends `verbose = off` +

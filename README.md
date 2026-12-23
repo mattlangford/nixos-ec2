@@ -100,9 +100,9 @@ Runnable examples: [`examples/minimal`](./examples/minimal),
 | `config` | Print the resolved settings as JSON. |
 
 Flags: `--host-name`, `--address`, `--name`, `--project`, `--region`,
-`--instance-type`, `--provisioning-instance-type`, `--recreate`, `--all`,
-`--ip`, `-y`, `-v`. `-v` prints each external command (shell-quoted) before
-running it.
+`--instance-type`, `--provisioning-instance-type`, `--build-on`, `--recreate`,
+`--all`, `--ip`, `-y`, `-v`. `-v` prints each external command (shell-quoted)
+before running it.
 
 ## `ec2Host` options
 
@@ -114,7 +114,8 @@ Every option has a default; set only what you need.
 | `name` | `<project>-<host>` | EC2 `Name` tag. |
 | `region` | `us-east-2` | AWS region. |
 | `instanceType` | `t3.small` | Type the box ends up running as. |
-| `provisioningInstanceType` | by arch | Type used during the install (a tiny box can't kexec the installer); auto-picks `t3.small`/`t4g.small`. |
+| `provisioningInstanceType` | by arch | Type used during the install (a tiny box can't kexec the installer); auto-picks `t3.medium`/`t4g.medium`. Raise it if the remote build runs out of memory. |
+| `buildOn` | `remote` | Where `nixos-anywhere` builds: `remote`, `local` (build here, copy the closure), or `auto`. |
 | `diskSizeGB` | `30` | Root EBS volume (`gp3`). |
 | `sshKey` / `keyName` | `null` / name | SSH key pair (generated + imported if absent). |
 | `targetUser` | `ec2-user` | Pre-install login user. |
