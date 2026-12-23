@@ -109,7 +109,7 @@ impl Settings {
     }
 }
 
-/// CLI value wins, then the flake's `ec2` option, then the default.
+/// CLI value wins, then the flake's `ec2Host` option, then the default.
 fn pick(cli: Option<String>, opt: Option<String>, default: &str) -> String {
     cli.or(opt).unwrap_or_else(|| default.to_string())
 }

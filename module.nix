@@ -1,5 +1,5 @@
 # NixOS options consumed by the `ec2` tool. Import this module in your flake and
-# the tool reads `config.ec2Host` directly — no separate config file.
+# the tool reads `config.ec2Host`.
 #
 #   modules = [ inputs.ec2.nixosModules.ec2 ./configuration.nix ];
 #   # then in configuration.nix:

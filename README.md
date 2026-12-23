@@ -194,13 +194,12 @@ architecture.
 ## How it works
 
 1. `ec2` evaluates the target flake — `config.ec2Host`, the host architecture
-   and the firewall ports, all gathered in a single `nix eval` — to learn the
-   host and its AWS settings. Nothing is hard-coded per project.
+   and the firewall ports — to learn the host and its AWS settings. Nothing is
+   hard-coded per project.
 2. `provision` creates the key pair, a security group with exactly those ports
    (plus 22), and the instance — reusing any instance tagged `Name=<name>`. It
    launches at `provisioningInstanceType` (2 GiB by default) so the NixOS
-   installer's ~430 MiB initrd fits in RAM; this is what lets a `t3.micro`
-   runtime box install at all.
+   installer has enough RAM to kexec even on a `t3.micro` runtime box.
 3. `up` runs `nixos-anywhere` over SSH to kexec into the NixOS installer and
    lay down `disko` + your config. Services (including any database) start on
    first boot.
@@ -221,10 +220,9 @@ the current one, and `ec2 ssh`/`deploy` look it up. For a stable hostname,
 allocate an Elastic IP and associate it in the console, or point a DNS record at
 the box with dynamic DNS (this repo's own config uses `services.ddclient`).
 
-Note that the provisioning resize itself is a stop/start (two cycles per `up`:
-up to the provisioning type, then down to `instanceType`), so the address
-definitely changes during a first install. `ec2 host` re-resolves, DDNS clients
-re-point, and ACME retries — an Elastic IP avoids the churn entirely.
+Note that the provisioning resize is itself a stop/start, so the address changes
+during a first install. `ec2 host` re-resolves, DDNS clients re-point, and ACME
+retries — an Elastic IP avoids the churn entirely.
 
 ## Troubleshooting
 
