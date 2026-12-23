@@ -136,7 +136,13 @@ binary (`--help`, `--version`, unknown command).
   resize logic in
   `app::ensure_instance_type` (mock-tested) and the AWS argv in the pure
   `aws::modify_instance_type_args`; the resize is a stop/start, so it changes
-  the ephemeral IP (fine for DDNS/ACME, gone with an Elastic IP).
+  the ephemeral IP (fine for DDNS/ACME, gone with an Elastic IP). `deploy` also
+  calls `app::reconcile_instance_type` first, so a changed `instanceType`
+  applies without reinstalling. It also calls `app::reconcile_security_group`,
+  which diffs the group's ingress (`aws::parse_ingress` + `aws::reconcile_rules`)
+  against `tcp_ports`/`udp_ports` + `allowCidr` and opens/closes the difference.
+  Only the tool-named group is touched, and only single-port tcp/udp IPv4 rules
+  (ranges, IPv6 and references are left alone).
 - nixos-anywhere's kexec download is noisy: on the target it runs `wget <url>
   -O- | tar -xv`, and the two streams interleave. `app::quiet_target_wget`
   (best-effort, before `app::install`) appends `verbose = off` +

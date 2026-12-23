@@ -1,5 +1,6 @@
 use crate::error::{bail, Context, Result};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -36,6 +37,81 @@ pub struct RunSpec {
 /// All AWS operations the orchestration layer needs. Implemented for real by
 /// [`AwsCli`] and faked in tests, so the decision logic can be tested without
 /// touching AWS.
+/// A single single-port ingress rule — the only kind this tool manages.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IngressRule {
+    pub proto: String,
+    pub port: u16,
+    pub cidr: String,
+}
+
+/// Parse `SecurityGroups[0].IpPermissions` into the single-port tcp/udp IPv4
+/// rules the tool manages (ignoring ranges, other protocols, IPv6 and refs).
+pub fn parse_ingress(permissions: &Value) -> Vec<IngressRule> {
+    let mut out = Vec::new();
+    let Some(list) = permissions.as_array() else {
+        return out;
+    };
+    for perm in list {
+        let Some(proto) = perm["IpProtocol"].as_str() else {
+            continue;
+        };
+        if proto != "tcp" && proto != "udp" {
+            continue;
+        }
+        let (Some(from), Some(to)) = (perm["FromPort"].as_u64(), perm["ToPort"].as_u64()) else {
+            continue;
+        };
+        if from != to {
+            continue;
+        }
+        let Ok(port) = u16::try_from(from) else {
+            continue;
+        };
+        if let Some(ranges) = perm["IpRanges"].as_array() {
+            for r in ranges {
+                if let Some(cidr) = r["CidrIp"].as_str() {
+                    out.push(IngressRule {
+                        proto: proto.to_string(),
+                        port,
+                        cidr: cidr.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What to add and what to remove to turn `current` into `desired`.
+pub fn reconcile_rules(
+    current: &[IngressRule],
+    desired: &[IngressRule],
+) -> (Vec<IngressRule>, Vec<IngressRule>) {
+    let cur: BTreeSet<IngressRule> = current.iter().cloned().collect();
+    let des: BTreeSet<IngressRule> = desired.iter().cloned().collect();
+    (
+        des.difference(&cur).cloned().collect(),
+        cur.difference(&des).cloned().collect(),
+    )
+}
+
+pub fn revoke_ingress_args(sg: &str, rule: &IngressRule) -> Vec<String> {
+    let perm = format!(
+        "IpProtocol={},FromPort={},ToPort={},IpRanges=[{{CidrIp={}}}]",
+        rule.proto, rule.port, rule.port, rule.cidr
+    );
+    let mut args = v(&[
+        "ec2",
+        "revoke-security-group-ingress",
+        "--group-id",
+        sg,
+        "--ip-permissions",
+    ]);
+    args.push(perm);
+    args
+}
+
 pub trait Ec2 {
     fn check_credentials(&self) -> Result<()>;
     /// The instance tagged `Name=<name>`, if one exists and isn't terminated.
@@ -51,6 +127,8 @@ pub trait Ec2 {
     fn create_security_group(&self, name: &str, vpc: &str, description: &str) -> Result<String>;
     fn delete_security_group(&self, name: &str) -> Result<()>;
     fn authorize_ingress(&self, sg: &str, proto: &str, port: u16, cidr: &str) -> Result<()>;
+    fn describe_ingress(&self, sg: &str) -> Result<Vec<IngressRule>>;
+    fn revoke_ingress(&self, sg: &str, rule: &IngressRule) -> Result<()>;
     fn resolve_ami(&self, ssm_param: &str) -> Result<String>;
     fn ami_root_device(&self, ami: &str) -> Result<String>;
     fn run_instance(&self, spec: &RunSpec) -> Result<String>;
@@ -389,6 +467,22 @@ impl Ec2 for AwsCli {
         bail!("aws {} failed: {}", args.join(" "), stderr.trim())
     }
 
+    fn describe_ingress(&self, sg: &str) -> Result<Vec<IngressRule>> {
+        let j = self.json(&v(&[
+            "ec2",
+            "describe-security-groups",
+            "--group-ids",
+            sg,
+            "--query",
+            "SecurityGroups[0].IpPermissions",
+        ]))?;
+        Ok(parse_ingress(&j))
+    }
+
+    fn revoke_ingress(&self, sg: &str, rule: &IngressRule) -> Result<()> {
+        self.check(&revoke_ingress_args(sg, rule))
+    }
+
     fn resolve_ami(&self, ssm_param: &str) -> Result<String> {
         let j = self.json(&v(&[
             "ssm",
@@ -537,6 +631,45 @@ mod tests {
         assert!(args.contains(&"modify-instance-attribute".to_string()));
         assert!(args.contains(&"i-123".to_string()));
         assert!(args.contains(&"Value=t3.micro".to_string()));
+    }
+
+    #[test]
+    fn parses_managed_ingress_only() {
+        let v = serde_json::json!([
+            { "IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "IpRanges": [{ "CidrIp": "0.0.0.0/0" }] },
+            { "IpProtocol": "udp", "FromPort": 51820, "ToPort": 51820, "IpRanges": [{ "CidrIp": "0.0.0.0/0" }] },
+            { "IpProtocol": "tcp", "FromPort": 8000, "ToPort": 9000, "IpRanges": [{ "CidrIp": "0.0.0.0/0" }] },
+            { "IpProtocol": "-1", "IpRanges": [] },
+            { "IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "Ipv6Ranges": [{ "CidrIpv6": "::/0" }] }
+        ]);
+        assert_eq!(
+            parse_ingress(&v),
+            vec![
+                IngressRule { proto: "tcp".into(), port: 80, cidr: "0.0.0.0/0".into() },
+                IngressRule { proto: "udp".into(), port: 51820, cidr: "0.0.0.0/0".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn reconcile_rules_adds_and_removes() {
+        let cur = vec![
+            IngressRule { proto: "tcp".into(), port: 8080, cidr: "0.0.0.0/0".into() },
+            IngressRule { proto: "tcp".into(), port: 80, cidr: "0.0.0.0/0".into() },
+        ];
+        let des = vec![
+            IngressRule { proto: "tcp".into(), port: 80, cidr: "0.0.0.0/0".into() },
+            IngressRule { proto: "tcp".into(), port: 443, cidr: "0.0.0.0/0".into() },
+        ];
+        let (add, remove) = reconcile_rules(&cur, &des);
+        assert_eq!(
+            add,
+            vec![IngressRule { proto: "tcp".into(), port: 443, cidr: "0.0.0.0/0".into() }]
+        );
+        assert_eq!(
+            remove,
+            vec![IngressRule { proto: "tcp".into(), port: 8080, cidr: "0.0.0.0/0".into() }]
+        );
     }
 
     #[test]

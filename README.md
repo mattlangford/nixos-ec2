@@ -92,7 +92,7 @@ Runnable examples: [`examples/minimal`](./examples/minimal),
 | Command | What it does |
 | --- | --- |
 | `provision` | Create the instance if missing, then install NixOS (wipes disk). |
-| `deploy` | rsync the working tree to `/root/<project>` and `nixos-rebuild switch`. |
+| `deploy` | Reconcile `instanceType` and security-group ports, then rsync + `nixos-rebuild switch`. |
 | `check` | Evaluate the flake's system locally. |
 | `ssh` / `host [--ip]` | SSH to root / print the public host. |
 | `status` / `list` | Show one instance / all instances for this project. |

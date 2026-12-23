@@ -2,7 +2,7 @@ use crate::error::{anyhow, bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::aws::{Ec2, Instance, RunSpec};
+use crate::aws::{reconcile_rules, Ec2, IngressRule, Instance, RunSpec};
 use crate::config::{build_tags, Settings, HARDWARE_CONFIG, NIXOS_ANYWHERE_REV, VOLUME_TYPE};
 use crate::tools::{Runner, Tools};
 
@@ -192,6 +192,63 @@ pub fn ensure_instance_type(
 
     ec2.wait_running(id)?;
     ec2.wait_status_ok(id)?;
+    Ok(())
+}
+
+/// Bring the managed instance in line with the flake's `instanceType`
+/// (stop → modify → start) without reinstalling. No-op when no instance is
+/// found or the type already matches. Used by `deploy`, so an `instanceType`
+/// change takes effect without a full re-provision.
+pub fn reconcile_instance_type(ec2: &dyn Ec2, s: &Settings, log: &mut dyn Write) -> Result<()> {
+    if let Some(inst) = ec2.find_instance_by_name(&s.name)? {
+        ensure_instance_type(ec2, &inst.id, &s.instance_type, log)?;
+    }
+    Ok(())
+}
+
+/// Reconcile the managed security group's ingress with the flake's firewall:
+/// open the ports it declares, and close single-port tcp/udp rules the tool
+/// opened before that are no longer wanted (so tightening `allowCidr` or
+/// removing a port actually takes effect). Only touches the tool-named group;
+/// no-op if the VPC or group is missing.
+pub fn reconcile_security_group(ec2: &dyn Ec2, s: &Settings, log: &mut dyn Write) -> Result<()> {
+    let Some(vpc) = ec2.default_vpc()? else {
+        return Ok(());
+    };
+    let sg = match ec2.find_security_group(&s.sg_name(), &vpc)? {
+        Some(sg) => sg,
+        None => {
+            writeln!(log, ">> No security group '{}' to reconcile.", s.sg_name())?;
+            return Ok(());
+        }
+    };
+
+    let current = ec2.describe_ingress(&sg)?;
+    let mut desired = Vec::new();
+    for port in &s.tcp_ports {
+        desired.push(IngressRule {
+            proto: "tcp".into(),
+            port: *port,
+            cidr: s.allow_cidr.clone(),
+        });
+    }
+    for port in &s.udp_ports {
+        desired.push(IngressRule {
+            proto: "udp".into(),
+            port: *port,
+            cidr: s.allow_cidr.clone(),
+        });
+    }
+
+    let (add, remove) = reconcile_rules(&current, &desired);
+    for rule in &add {
+        writeln!(log, ">> SG open {} {}/{}", rule.proto, rule.port, rule.cidr)?;
+        ec2.authorize_ingress(&sg, &rule.proto, rule.port, &rule.cidr)?;
+    }
+    for rule in &remove {
+        writeln!(log, ">> SG close {} {}/{}", rule.proto, rule.port, rule.cidr)?;
+        ec2.revoke_ingress(&sg, rule)?;
+    }
     Ok(())
 }
 
@@ -484,8 +541,10 @@ mod tests {
         root_device: String,
         run_id: String,
         managed: Vec<Instance>,
+        ingress: Vec<IngressRule>,
         imported: RefCell<Vec<String>>,
         authorized: RefCell<Vec<(String, u16)>>,
+        revoked: RefCell<Vec<IngressRule>>,
         run_spec: RefCell<Option<RunSpec>>,
         terminated: RefCell<Vec<String>>,
         deleted_sg: RefCell<Vec<String>>,
@@ -537,6 +596,13 @@ mod tests {
         }
         fn authorize_ingress(&self, _sg: &str, proto: &str, port: u16, _cidr: &str) -> Result<()> {
             self.authorized.borrow_mut().push((proto.to_string(), port));
+            Ok(())
+        }
+        fn describe_ingress(&self, _sg: &str) -> Result<Vec<IngressRule>> {
+            Ok(self.ingress.clone())
+        }
+        fn revoke_ingress(&self, _sg: &str, rule: &IngressRule) -> Result<()> {
+            self.revoked.borrow_mut().push(rule.clone());
             Ok(())
         }
         fn resolve_ami(&self, _ssm: &str) -> Result<String> {
@@ -725,6 +791,86 @@ mod tests {
             "no AWS calls expected: {:?}",
             m.ops.borrow()
         );
+    }
+
+    #[test]
+    fn reconcile_security_group_opens_and_closes() {
+        let m = MockEc2 {
+            default_vpc: Some("vpc-1".into()),
+            sg: Some("sg-1".into()),
+            ingress: vec![IngressRule {
+                proto: "tcp".into(),
+                port: 8080,
+                cidr: "0.0.0.0/0".into(),
+            }],
+            ..Default::default()
+        };
+        let s = Settings {
+            tcp_ports: vec![22, 80],
+            udp_ports: vec![],
+            allow_cidr: "0.0.0.0/0".into(),
+            ..settings()
+        };
+        let mut log = Vec::new();
+        reconcile_security_group(&m, &s, &mut log).unwrap();
+        let auth = m.authorized.borrow();
+        assert!(auth.contains(&("tcp".into(), 22)));
+        assert!(auth.contains(&("tcp".into(), 80)));
+        assert_eq!(auth.len(), 2);
+        assert_eq!(
+            &*m.revoked.borrow(),
+            &[IngressRule {
+                proto: "tcp".into(),
+                port: 8080,
+                cidr: "0.0.0.0/0".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn reconcile_security_group_noop_without_group() {
+        let m = MockEc2 {
+            default_vpc: Some("vpc-1".into()),
+            ..Default::default()
+        };
+        let mut log = Vec::new();
+        reconcile_security_group(&m, &settings(), &mut log).unwrap();
+        assert!(m.authorized.borrow().is_empty());
+        assert!(m.revoked.borrow().is_empty());
+    }
+
+    #[test]
+    fn reconcile_instance_type_resizes_the_found_instance() {
+        let m = MockEc2 {
+            find: Some(Instance {
+                id: "i-1".into(),
+                ..Default::default()
+            }),
+            instance: Instance {
+                state: "running".into(),
+                instance_type: "t3.micro".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let s = Settings {
+            instance_type: "t3.small".into(),
+            ..settings()
+        };
+        let mut log = Vec::new();
+        reconcile_instance_type(&m, &s, &mut log).unwrap();
+        assert_eq!(
+            &*m.modified.borrow(),
+            &[("i-1".to_string(), "t3.small".to_string())]
+        );
+    }
+
+    #[test]
+    fn reconcile_instance_type_noop_without_instance() {
+        let m = MockEc2::default();
+        let mut log = Vec::new();
+        reconcile_instance_type(&m, &settings(), &mut log).unwrap();
+        assert!(m.ops.borrow().is_empty());
     }
 
     #[test]

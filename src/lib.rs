@@ -110,6 +110,13 @@ pub fn run(cli: Cli) -> Result<()> {
             app::ensure_instance_type(&ec2, &id, &s.instance_type, &mut log)?;
         }
         Command::Deploy => {
+            // Reconcile the instance type first (stop/modify/start). A resize
+            // changes the IP, so resolve the host afterwards. Skipped for
+            // `--address` hosts, which the tool does not own.
+            if s.address.is_none() {
+                app::reconcile_instance_type(&ec2, &s, &mut log)?;
+                app::reconcile_security_group(&ec2, &s, &mut log)?;
+            }
             let host = app::resolve_host(&ec2, &s)?;
             let cwd = std::env::current_dir()?;
             app::deploy(&runner, &s, &host, &cwd)?;
