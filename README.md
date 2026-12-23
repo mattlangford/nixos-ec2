@@ -14,18 +14,13 @@ on EC2 (a [disko](https://github.com/nix-community/disko) layout and removable
 EFI boot). The host's architecture, firewall ports and the `ec2Host` options are
 read from the evaluated NixOS config, so the AWS resources always match it.
 
-## Quick start (this repo)
+## Build it
 
 ```sh
-aws configure     # one-time: AWS credentials
-nix develop       # puts `ec2` (and cargo/rustc/clippy) on PATH
-ec2 provision     # create + install NixOS (wipes the root disk)
-ec2 deploy        # after editing configuration.nix
-ec2 ssh
-ec2 destroy -y    # tear it down
+nix develop        # cargo, rustc, clippy, rustfmt, and `ec2`
+nix build .#ec2    # the wrapped binary
+nix run .#ec2 -- --help
 ```
-
-Without a dev shell: `nix run .#ec2 -- provision` (`nix run .` defaults to `ec2`).
 
 ## Using it from another flake
 
@@ -127,14 +122,6 @@ Every option has a default; set only what you need.
 
 The architecture comes from the flake (`nixpkgs.hostPlatform`), so pick a
 matching family (`t4g`/`m6g` for `aarch64-linux`).
-
-## Notes
-
-- The instance has an **ephemeral** public IP (no Elastic IP), so stop/start —
-  including the install's resize — changes the address. Use `ec2 host`; add an
-  Elastic IP or DDNS (this repo uses `services.ddclient`) for a stable name.
-- `deploy` syncs local `path:` flake inputs and overrides them on the remote;
-  use a `github:` input in production.
 
 ## Development
 

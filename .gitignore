@@ -1,6 +1,3 @@
-# generated WireGuard client keys/configs — never commit these
-clients/
-
 # nix build output
 result
 result-*

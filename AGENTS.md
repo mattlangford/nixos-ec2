@@ -9,11 +9,9 @@ usage lives in [`README.md`](./README.md).
   AWS EC2 via `nixos-anywhere`.
 - [`module.nix`](./module.nix): the `ec2Host` NixOS options. Projects import it
   via `nixosModules.ec2`, and the tool reads `config.ec2Host` with `nix eval`.
-- A Nix flake (`flake.nix`) that packages `ec2` and also builds the author's
-  personal server (`configuration.nix`, `disk-config.nix`, …).
-
-The tool is meant to be reusable from other flakes; the NixOS config is
-personal and is not part of the reusable surface.
+- A Nix flake (`flake.nix`) that packages `ec2` and exposes the module.
+- [`examples/`](./examples): standalone flakes showing the expected project
+  shape.
 
 ## Build & test
 
@@ -185,8 +183,3 @@ The pattern (flake + disko + nixos-anywhere) is standard. Mature neighbors:
 | Push/fleet deploy | [deploy-rs](https://github.com/serokell/deploy-rs), [colmena](https://github.com/zhaofengli/colmena), [morph](https://github.com/DBCDK/morph), [krops](https://github.com/krebs/krops) |
 | Infra-as-code (AWS) | [terraform-nixos](https://github.com/nix-community/terraform-nixos), [terranix](https://github.com/terranix/terranix), [NixOps4](https://github.com/NixOS/nixops) |
 | Server defaults | [srvos](https://github.com/serokell/nixos-srvos) |
-
-## Before publishing config changes
-
-Scrub the personal bits in `configuration.nix` before making it public: root
-`authorizedKeys`, domains, the ACME email, and Namecheap settings.

@@ -1,15 +1,11 @@
 {
-  description = "NixOS on EC2: reusable Rust provision + deploy tooling, plus my box";
+  description = "Provision and deploy NixOS flakes to AWS EC2";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-    disko = {
-      url = "github:nix-community/disko";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
-  outputs = { self, nixpkgs, disko, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -46,16 +42,6 @@
     in
     {
       nixosModules.ec2 = ./module.nix;
-
-      nixosConfigurations.web = nixpkgs.lib.nixosSystem {
-        system = "x86_64-linux"; # use aarch64-linux for Graviton (t4g/m6g/...)
-        modules = [
-          disko.nixosModules.disko
-          ./module.nix
-          ./configuration.nix
-          ./hardware-configuration.nix
-        ];
-      };
 
       packages = forAllSystems (pkgs: {
         default = mkEc2 pkgs;
