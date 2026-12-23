@@ -57,13 +57,14 @@ fn settings_json(s: &config::Settings) -> serde_json::Value {
 }
 
 pub fn run(cli: Cli) -> Result<()> {
-    let flake = flake::NixFlake::default();
-    let home = tools::LocalTools.home_dir();
+    let verbose = cli.verbose;
+    let flake = flake::NixFlake::new(verbose);
+    let home = tools::LocalTools::new(verbose).home_dir();
     let s = config::resolve(&cli.overrides(), &flake, &project_default(), &home)?;
 
-    let ec2 = aws::AwsCli::new(s.region.clone());
-    let runner = tools::ProcessRunner;
-    let local = tools::LocalTools;
+    let ec2 = aws::AwsCli::new(s.region.clone(), verbose);
+    let runner = tools::ProcessRunner::new(verbose);
+    let local = tools::LocalTools::new(verbose);
     let mut log = io::stderr();
 
     // Commands that touch neither AWS nor SSH.
@@ -96,6 +97,8 @@ pub fn run(cli: Cli) -> Result<()> {
                 cli.yes,
                 &format!("About to WIPE the disk on {}@{host}", s.target_user),
             )?;
+            // Best effort: quiet the pre-install wget's progress meter.
+            let _ = app::quiet_target_wget(&runner, &s, &host);
             app::install(&runner, &s, &host)?;
             if s.address.is_none() {
                 app::ensure_instance_type(&ec2, &id, &s.instance_type, &mut log)?;
@@ -110,6 +113,7 @@ pub fn run(cli: Cli) -> Result<()> {
             let id = if s.address.is_none() {
                 Some(
                     ec2.find_instance_by_name(&s.name)?
+                        .map(|i| i.id)
                         .context("no instance; run 'ec2 up' first")?,
                 )
             } else {
@@ -123,6 +127,8 @@ pub fn run(cli: Cli) -> Result<()> {
                 cli.yes,
                 &format!("About to WIPE the disk on {}@{host}", s.target_user),
             )?;
+            // Best effort: quiet the pre-install wget's progress meter.
+            let _ = app::quiet_target_wget(&runner, &s, &host);
             app::install(&runner, &s, &host)?;
             if let Some(id) = &id {
                 app::ensure_instance_type(&ec2, id, &s.instance_type, &mut log)?;
@@ -140,10 +146,9 @@ pub fn run(cli: Cli) -> Result<()> {
             runner.run(&app::ssh_program(), &args)?;
         }
         Command::Host { ip } => {
-            let id = ec2
+            let inst = ec2
                 .find_instance_by_name(&s.name)?
                 .context("no instance; run 'ec2 up' first")?;
-            let inst = ec2.get_instance(&id)?;
             if *ip {
                 println!("{}", inst.public_ip.unwrap_or_default());
             } else {
@@ -152,8 +157,7 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::Status => match ec2.find_instance_by_name(&s.name)? {
             None => eprintln!(">> No instance named '{}'.", s.name),
-            Some(id) => {
-                let i = ec2.get_instance(&id)?;
+            Some(i) => {
                 println!(
                     "id:    {}\ntype:  {}\nstate: {}\nhost:  {}\nip:    {}",
                     i.id,
@@ -170,12 +174,11 @@ pub fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Destroy { all } => {
-            if let Some(id) = ec2.find_instance_by_name(&s.name)? {
-                confirm_destructive(cli.yes, &format!("Terminate instance {id}"))?;
-                app::destroy(&ec2, &s, *all, &mut log)?;
-            } else {
-                app::destroy(&ec2, &s, *all, &mut log)?;
+            let found = ec2.find_instance_by_name(&s.name)?;
+            if let Some(inst) = &found {
+                confirm_destructive(cli.yes, &format!("Terminate instance {}", inst.id))?;
             }
+            app::destroy(&ec2, found.as_ref(), &s, *all, &mut log)?;
         }
         Command::Check | Command::Config => unreachable!("handled above"),
     }

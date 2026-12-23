@@ -37,6 +37,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "TYPE")]
     pub provisioning_instance_type: Option<String>,
 
+    /// Print every external command (aws/nix/ssh/rsync) before running it.
+    #[arg(short = 'v', long, global = true)]
+    pub verbose: bool,
+
     /// Terminate any existing instance before creating a new one.
     #[arg(long, global = true)]
     pub recreate: bool,
@@ -145,6 +149,13 @@ mod tests {
             after.provisioning_instance_type.as_deref(),
             Some("t3.medium")
         );
+    }
+
+    #[test]
+    fn parses_verbose() {
+        assert!(parse(&["ec2", "up", "--verbose"]).verbose);
+        assert!(parse(&["ec2", "-v", "ssh"]).verbose);
+        assert!(!parse(&["ec2", "up"]).verbose);
     }
 
     #[test]

@@ -1,41 +1,70 @@
 use crate::error::{bail, Context, Result};
 use std::process::Command;
 
+/// Everything `config::resolve` reads from the flake, gathered in a single
+/// `nix eval` so we don't spawn one `nix` per attribute.
+#[derive(Debug, Clone, Default)]
+pub struct HostInfo {
+    /// Evaluated `config.ec2Host` (`{}` if the module isn't imported).
+    pub ec2: serde_json::Value,
+    /// `config.nixpkgs.hostPlatform.system`, if it evaluates.
+    pub system: Option<String>,
+    pub tcp_ports: Vec<u16>,
+    pub udp_ports: Vec<u16>,
+}
+
 /// Read-only queries against the flake in the current directory. Abstracted so
 /// provisioning logic can be tested without shelling out to Nix.
 pub trait Flake {
     fn config_names(&self) -> Result<Vec<String>>;
-    fn host_system(&self, host: &str) -> Result<Option<String>>;
-    fn tcp_ports(&self, host: &str) -> Result<Vec<u16>>;
-    fn udp_ports(&self, host: &str) -> Result<Vec<u16>>;
-    /// The evaluated `config.ec2Host` attrset (empty if the module is not imported).
-    fn ec2_options(&self, host: &str) -> Result<serde_json::Value>;
+    /// One evaluation of everything [`resolve`](crate::config::resolve) needs
+    /// for `host`: `ec2Host`, architecture and firewall ports.
+    fn inspect(&self, host: &str) -> Result<HostInfo>;
     fn eval_toplevel(&self, host: &str) -> Result<()>;
 }
 
 pub struct NixFlake {
     /// Flake reference; "." means the flake in the current directory.
     pub flake_ref: String,
+    pub verbose: bool,
 }
 
-impl Default for NixFlake {
-    fn default() -> Self {
+impl NixFlake {
+    pub fn new(verbose: bool) -> Self {
         Self {
             flake_ref: ".".to_string(),
+            verbose,
         }
     }
 }
 
-fn run_nix(args: &[&str]) -> Result<std::process::Output> {
+impl Default for NixFlake {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+fn run_nix(verbose: bool, args: &[&str]) -> Result<std::process::Output> {
+    crate::tools::log_command(
+        verbose,
+        "nix",
+        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+    );
     Command::new("nix")
         .args(args)
         .output()
         .context("failed to run 'nix' (is it on PATH?)")
 }
 
-fn nix_json(ref_: &str, attr: &str) -> Result<serde_json::Value> {
-    let installable = format!("{ref_}#{attr}");
-    let out = run_nix(&["eval", "--json", &installable])?;
+/// `nix eval --json <installable> [--apply <fn>]`.
+fn nix_json(verbose: bool, installable: &str, apply: Option<&str>) -> Result<serde_json::Value> {
+    let mut args = vec!["eval", "--json"];
+    if let Some(f) = apply {
+        args.push("--apply");
+        args.push(f);
+    }
+    args.push(installable);
+    let out = run_nix(verbose, &args)?;
     if !out.status.success() {
         bail!(
             "nix eval {installable} failed: {}",
@@ -45,9 +74,9 @@ fn nix_json(ref_: &str, attr: &str) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-fn nix_raw(ref_: &str, attr: &str) -> Result<String> {
+fn nix_raw(verbose: bool, ref_: &str, attr: &str) -> Result<String> {
     let installable = format!("{ref_}#{attr}");
-    let out = run_nix(&["eval", "--raw", &installable])?;
+    let out = run_nix(verbose, &["eval", "--raw", &installable])?;
     if !out.status.success() {
         bail!(
             "nix eval {installable} failed: {}",
@@ -70,13 +99,16 @@ fn json_ports(v: &serde_json::Value) -> Vec<u16> {
 
 impl Flake for NixFlake {
     fn config_names(&self) -> Result<Vec<String>> {
-        let out = run_nix(&[
-            "eval",
-            "--json",
-            &format!("{}#nixosConfigurations", self.flake_ref),
-            "--apply",
-            "builtins.attrNames",
-        ])?;
+        let out = run_nix(
+            self.verbose,
+            &[
+                "eval",
+                "--json",
+                &format!("{}#nixosConfigurations", self.flake_ref),
+                "--apply",
+                "builtins.attrNames",
+            ],
+        )?;
         if !out.status.success() {
             bail!(
                 "could not read nixosConfigurations from the flake: {}",
@@ -93,58 +125,31 @@ impl Flake for NixFlake {
             .unwrap_or_default())
     }
 
-    fn ec2_options(&self, host: &str) -> Result<serde_json::Value> {
-        let installable = format!(
-            "{}#nixosConfigurations.{host}.config.ec2Host",
-            self.flake_ref
+    fn inspect(&self, host: &str) -> Result<HostInfo> {
+        // `c.ec2Host or {}` keeps a flake that doesn't import nixosModules.ec2
+        // working (defaults apply); a real eval error still propagates.
+        let apply = concat!(
+            "c: { ec2 = c.ec2Host or {}; ",
+            "system = c.nixpkgs.hostPlatform.system or c.pkgs.stdenv.hostPlatform.system; ",
+            "tcp = c.networking.firewall.allowedTCPPorts; ",
+            "udp = c.networking.firewall.allowedUDPPorts; }"
         );
-        let out = run_nix(&["eval", "--json", &installable])?;
-        if out.status.success() {
-            return Ok(serde_json::from_slice(&out.stdout).context("parsing config.ec2Host")?);
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        // Distinguish "the project didn't import nixosModules.ec2" (fine, use
-        // defaults) from a real evaluation error (must surface).
-        if stderr.contains("attribute 'ec2Host' missing") {
-            return Ok(serde_json::json!({}));
-        }
-        bail!("could not evaluate {installable}: {}", stderr.trim())
-    }
-
-    fn host_system(&self, host: &str) -> Result<Option<String>> {
-        let first = format!("nixosConfigurations.{host}.config.nixpkgs.hostPlatform.system");
-        if let Ok(s) = nix_raw(&self.flake_ref, &first) {
-            if !s.is_empty() {
-                return Ok(Some(s));
-            }
-        }
-        let second = format!("nixosConfigurations.{host}.pkgs.stdenv.hostPlatform.system");
-        if let Ok(s) = nix_raw(&self.flake_ref, &second) {
-            if !s.is_empty() {
-                return Ok(Some(s));
-            }
-        }
-        Ok(None)
-    }
-
-    fn tcp_ports(&self, host: &str) -> Result<Vec<u16>> {
-        let v = nix_json(
-            &self.flake_ref,
-            &format!("nixosConfigurations.{host}.config.networking.firewall.allowedTCPPorts"),
-        )?;
-        Ok(json_ports(&v))
-    }
-
-    fn udp_ports(&self, host: &str) -> Result<Vec<u16>> {
-        let v = nix_json(
-            &self.flake_ref,
-            &format!("nixosConfigurations.{host}.config.networking.firewall.allowedUDPPorts"),
-        )?;
-        Ok(json_ports(&v))
+        let installable = format!("{}#nixosConfigurations.{host}.config", self.flake_ref);
+        let v = nix_json(self.verbose, &installable, Some(apply))?;
+        Ok(HostInfo {
+            ec2: v
+                .get("ec2")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
+            system: v.get("system").and_then(|x| x.as_str()).map(String::from),
+            tcp_ports: json_ports(&v["tcp"]),
+            udp_ports: json_ports(&v["udp"]),
+        })
     }
 
     fn eval_toplevel(&self, host: &str) -> Result<()> {
         let drv = nix_raw(
+            self.verbose,
             &self.flake_ref,
             &format!("nixosConfigurations.{host}.config.system.build.toplevel.drvPath"),
         )?;
@@ -170,17 +175,13 @@ impl Flake for FakeFlake {
     fn config_names(&self) -> Result<Vec<String>> {
         Ok(self.hosts.clone())
     }
-    fn host_system(&self, _host: &str) -> Result<Option<String>> {
-        Ok(self.system.clone())
-    }
-    fn tcp_ports(&self, _host: &str) -> Result<Vec<u16>> {
-        Ok(self.tcp.clone())
-    }
-    fn udp_ports(&self, _host: &str) -> Result<Vec<u16>> {
-        Ok(self.udp.clone())
-    }
-    fn ec2_options(&self, _host: &str) -> Result<serde_json::Value> {
-        Ok(self.ec2.clone())
+    fn inspect(&self, _host: &str) -> Result<HostInfo> {
+        Ok(HostInfo {
+            ec2: self.ec2.clone(),
+            system: self.system.clone(),
+            tcp_ports: self.tcp.clone(),
+            udp_ports: self.udp.clone(),
+        })
     }
     fn eval_toplevel(&self, _host: &str) -> Result<()> {
         Ok(())

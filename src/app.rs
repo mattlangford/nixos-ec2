@@ -2,7 +2,7 @@ use crate::error::{anyhow, bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::aws::{Ec2, RunSpec};
+use crate::aws::{Ec2, Instance, RunSpec};
 use crate::config::{build_tags, Settings, HARDWARE_CONFIG, NIXOS_ANYWHERE_REV, VOLUME_TYPE};
 use crate::tools::{Runner, Tools};
 
@@ -12,13 +12,12 @@ pub fn resolve_host(ec2: &dyn Ec2, s: &Settings) -> Result<String> {
     if let Some(addr) = &s.address {
         return Ok(addr.clone());
     }
-    let id = ec2
+    let inst = ec2
         .find_instance_by_name(&s.name)?
         .ok_or_else(|| anyhow!("no instance named '{}'; run 'ec2 up' first", s.name))?;
-    let inst = ec2.get_instance(&id)?;
     inst.host()
         .map(String::from)
-        .ok_or_else(|| anyhow!("instance {id} has no public address"))
+        .ok_or_else(|| anyhow!("instance {} has no public address", inst.id))
 }
 
 /// Create the instance if needed. Returns the instance id. Idempotent unless
@@ -30,18 +29,21 @@ pub fn provision(
     recreate: bool,
     log: &mut dyn Write,
 ) -> Result<String> {
-    if let Some(id) = ec2.find_instance_by_name(&s.name)? {
+    if let Some(inst) = ec2.find_instance_by_name(&s.name)? {
         if !recreate {
-            let inst = ec2.get_instance(&id)?;
             writeln!(log, ">> Instance '{}' already exists; reusing it.", s.name)?;
             if let Some(h) = inst.host() {
-                writeln!(log, "   id:   {id}\n   host: {h}")?;
+                writeln!(log, "   id:   {}\n   host: {h}", inst.id)?;
             }
-            return Ok(id);
+            return Ok(inst.id);
         }
-        writeln!(log, ">> Terminating existing instance {id} (--recreate)...")?;
-        ec2.terminate(&id)?;
-        ec2.wait_terminated(&id)?;
+        writeln!(
+            log,
+            ">> Terminating existing instance {} (--recreate)...",
+            inst.id
+        )?;
+        ec2.terminate(&inst.id)?;
+        ec2.wait_terminated(&inst.id)?;
     }
 
     // SSH key pair.
@@ -90,11 +92,19 @@ pub fn provision(
     let root_device = ec2.ami_root_device(&ami)?;
     let tags = build_tags(&s.name, &s.project);
 
-    writeln!(
-        log,
-        ">> Launching {} ({}) ...",
-        s.provisioning_instance_type, s.arch
-    )?;
+    if s.provisioning_instance_type == s.instance_type {
+        writeln!(
+            log,
+            ">> Launching {} ({}) ...",
+            s.provisioning_instance_type, s.arch
+        )?;
+    } else {
+        writeln!(
+            log,
+            ">> Launching {} ({}) for the install; will resize to {} when done ...",
+            s.provisioning_instance_type, s.arch, s.instance_type
+        )?;
+    }
     let spec = RunSpec {
         ami,
         instance_type: s.provisioning_instance_type.clone(),
@@ -123,8 +133,9 @@ pub fn provision(
 
 /// Make sure `id` is running at `want`, resizing if needed.
 ///
-/// Stop/modify/start only when the type actually differs; also starts an
-/// instance left stopped by a previous run. No-op when already correct.
+/// Resizing (stop → modify type → start) only happens when the type actually
+/// differs; an instance left stopped by a previous run is started. No-op when
+/// already running at the right type.
 pub fn ensure_instance_type(
     ec2: &dyn Ec2,
     id: &str,
@@ -132,47 +143,75 @@ pub fn ensure_instance_type(
     log: &mut dyn Write,
 ) -> Result<()> {
     let inst = ec2.get_instance(id)?;
-    let running = inst.state == "running";
-    if running && inst.instance_type == want {
+    let needs_resize = inst.instance_type != want;
+
+    if !needs_resize && inst.state == "running" {
         return Ok(());
     }
-    if running {
+
+    if needs_resize {
+        // A type change requires the instance to be stopped first.
         writeln!(
             log,
             ">> Resizing {id} {} -> {want} (stop/modify/start) ...",
             inst.instance_type
         )?;
-        ec2.stop_instance(id)?;
-    } else {
-        writeln!(
-            log,
-            ">> Starting {id} at {want} (currently {}) ...",
-            inst.instance_type
-        )?;
-    }
-    ec2.wait_stopped(id)?; // immediate if already stopped
-    if inst.instance_type != want {
+        match inst.state.as_str() {
+            "stopped" => {}
+            "stopping" => ec2.wait_stopped(id)?,
+            "pending" => {
+                // A start is still in flight; let it settle before stopping.
+                ec2.wait_running(id)?;
+                ec2.stop_instance(id)?;
+                ec2.wait_stopped(id)?;
+            }
+            _ => {
+                // running
+                ec2.stop_instance(id)?;
+                ec2.wait_stopped(id)?;
+            }
+        }
         ec2.modify_instance_type(id, want)?;
+        ec2.start_instance(id)?;
+    } else {
+        // Type already correct; just make sure it is running.
+        match inst.state.as_str() {
+            "pending" => {} // already coming up
+            "stopping" => {
+                ec2.wait_stopped(id)?;
+                writeln!(log, ">> Starting {id} ...")?;
+                ec2.start_instance(id)?;
+            }
+            _ => {
+                // stopped (running returned early above)
+                writeln!(log, ">> Starting {id} ...")?;
+                ec2.start_instance(id)?;
+            }
+        }
     }
-    ec2.start_instance(id)?;
+
     ec2.wait_running(id)?;
     ec2.wait_status_ok(id)?;
     Ok(())
 }
 
 /// Terminate the instance. `all` also deletes the security group and key pair.
-pub fn destroy(ec2: &dyn Ec2, s: &Settings, all: bool, log: &mut dyn Write) -> Result<()> {
-    let id = match ec2.find_instance_by_name(&s.name)? {
-        Some(id) => id,
-        None => {
-            writeln!(log, ">> No instance named '{}' to destroy.", s.name)?;
-            return Ok(());
-        }
+pub fn destroy(
+    ec2: &dyn Ec2,
+    inst: Option<&Instance>,
+    s: &Settings,
+    all: bool,
+    log: &mut dyn Write,
+) -> Result<()> {
+    let Some(inst) = inst else {
+        writeln!(log, ">> No instance named '{}' to destroy.", s.name)?;
+        return Ok(());
     };
+    let id = &inst.id;
 
     writeln!(log, ">> Terminating {id} ...")?;
-    ec2.terminate(&id)?;
-    ec2.wait_terminated(&id)?;
+    ec2.terminate(id)?;
+    ec2.wait_terminated(id)?;
 
     if all {
         let sg_name = s.sg_name();
@@ -251,6 +290,19 @@ pub fn install_args(s: &Settings, host: &str) -> Vec<String> {
         "--".to_string(),
     ];
     a.extend(key_args(s));
+    // OpenSSH 10 (bundled with nixos-anywhere) logs host-key acceptance,
+    // post-quantum-KEX notices and pseudo-terminal hints at INFO level. Keep
+    // the install output to errors; real failures are still reported.
+    a.push("--ssh-option".to_string());
+    a.push("LogLevel=ERROR".to_string());
+    // During install Nix consults a local (unsigned) substitute store and, with
+    // `require-sigs` on, spams "ignoring substitute ... from 'local'" and
+    // re-fetches instead of using it. nixos-anywhere already copies with
+    // `--no-check-sigs`, so this matches its trust model and avoids the extra
+    // downloads (content hashes are still verified).
+    a.push("--option".to_string());
+    a.push("require-sigs".to_string());
+    a.push("false".to_string());
     a.push("--flake".to_string());
     a.push(format!(".#{}", s.host));
     a.push("--build-on".to_string());
@@ -338,7 +390,37 @@ pub fn rebuild_args(s: &Settings, host: &str, overrides: &[(String, String)]) ->
 }
 
 pub fn install(runner: &dyn Runner, s: &Settings, host: &str) -> Result<()> {
-    runner.run("nix", &install_args(s, host))
+    // `run_install` drops wget's progress meter and mutes the kexec phase.
+    runner.run_install("nix", &install_args(s, host))
+}
+
+/// Best-effort: stop the pre-install `wget` on the target from drawing its
+/// progress meter.
+///
+/// nixos-anywhere downloads the kexec tarball there with `wget <url> -O- |
+/// tar -xv`; the meter and tar's file list share one stream and interleave,
+/// garbling the output. `wget` reads `~/.wgetrc`, so we append two settings
+/// before installing instead of trying to filter the output. Errors are
+/// ignored: this is cosmetic and the install must proceed either way.
+pub fn quiet_target_wget(runner: &dyn Runner, s: &Settings, host: &str) -> Result<()> {
+    let mut args = vec![
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=no".to_string(),
+        "-o".to_string(),
+        "UserKnownHostsFile=/dev/null".to_string(),
+        "-o".to_string(),
+        "LogLevel=ERROR".to_string(),
+    ];
+    args.extend(key_args(s));
+    args.push(format!("{}@{}", s.target_user, host));
+    // printf gets `\n`, so the remote file ends up with real newlines.
+    let wgetrc = "grep -q '^showprogress' ~/.wgetrc 2>/dev/null || printf 'verbose = off\\nshowprogress = off\\n' >> ~/.wgetrc";
+    args.push(wgetrc.to_string());
+    runner.run(&ssh_program(), &args)
 }
 
 pub fn deploy(runner: &dyn Runner, s: &Settings, host: &str, cwd: &Path) -> Result<()> {
@@ -372,7 +454,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockEc2 {
-        find: Option<String>,
+        find: Option<Instance>,
         instance: Instance,
         key_exists_aws: bool,
         default_vpc: Option<String>,
@@ -397,7 +479,7 @@ mod tests {
         fn check_credentials(&self) -> Result<()> {
             Ok(())
         }
-        fn find_instance_by_name(&self, _name: &str) -> Result<Option<String>> {
+        fn find_instance_by_name(&self, _name: &str) -> Result<Option<Instance>> {
             Ok(self.find.clone())
         }
         fn get_instance(&self, _id: &str) -> Result<Instance> {
@@ -599,6 +681,11 @@ mod tests {
         let spec = m.run_spec.borrow();
         let spec = spec.as_ref().expect("run_instance should have been called");
         assert_eq!(spec.instance_type, "t3.small");
+        let text = String::from_utf8(log).unwrap();
+        assert!(
+            text.contains("will resize to t3.micro"),
+            "log should advertise the resize: {text}"
+        );
     }
 
     #[test]
@@ -672,7 +759,55 @@ mod tests {
         assert_eq!(
             &*m.ops.borrow(),
             &[
+                "start".to_string(),
+                "wait_running".to_string(),
+                "wait_status_ok".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ensure_instance_type_waits_for_pending_without_resize() {
+        let m = MockEc2 {
+            instance: Instance {
+                state: "pending".into(),
+                instance_type: "t3.small".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut log = Vec::new();
+        ensure_instance_type(&m, "i-1", "t3.small", &mut log).unwrap();
+        // Must not stop an instance that is still launching; just wait it out.
+        assert!(!m.ops.borrow().contains(&"stop".to_string()));
+        assert!(m.modified.borrow().is_empty());
+        assert_eq!(
+            &*m.ops.borrow(),
+            &["wait_running".to_string(), "wait_status_ok".to_string()]
+        );
+    }
+
+    #[test]
+    fn ensure_instance_type_resizes_pending_instance() {
+        let m = MockEc2 {
+            instance: Instance {
+                state: "pending".into(),
+                instance_type: "t3.small".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut log = Vec::new();
+        ensure_instance_type(&m, "i-1", "t3.micro", &mut log).unwrap();
+        // Wait for the launch to finish, *then* stop/modify/start. Stopping a
+        // pending instance (or waiting for it to stop on its own) would hang.
+        assert_eq!(
+            &*m.ops.borrow(),
+            &[
+                "wait_running".to_string(),
+                "stop".to_string(),
                 "wait_stopped".to_string(),
+                "modify:t3.micro".to_string(),
                 "start".to_string(),
                 "wait_running".to_string(),
                 "wait_status_ok".to_string(),
@@ -683,7 +818,10 @@ mod tests {
     #[test]
     fn provision_reuses_existing_instance() {
         let m = MockEc2 {
-            find: Some("i-1".into()),
+            find: Some(Instance {
+                id: "i-1".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let tools = MockTools::default();
@@ -700,7 +838,10 @@ mod tests {
     #[test]
     fn provision_recreate_terminates_first() {
         let m = MockEc2 {
-            find: Some("i-1".into()),
+            find: Some(Instance {
+                id: "i-1".into(),
+                ..Default::default()
+            }),
             run_id: "i-2".into(),
             default_vpc: Some("vpc-1".into()),
             subnet: Some("subnet-1".into()),
@@ -734,12 +875,13 @@ mod tests {
 
     #[test]
     fn destroy_all_deletes_sg_and_key() {
-        let m = MockEc2 {
-            find: Some("i-1".into()),
+        let m = MockEc2::default();
+        let inst = Instance {
+            id: "i-1".into(),
             ..Default::default()
         };
         let mut log = Vec::new();
-        destroy(&m, &settings(), true, &mut log).unwrap();
+        destroy(&m, Some(&inst), &settings(), true, &mut log).unwrap();
         assert_eq!(&*m.terminated.borrow(), &["i-1".to_string()]);
         assert_eq!(&*m.deleted_sg.borrow(), &["nixos-web-sg".to_string()]);
         assert_eq!(&*m.deleted_key.borrow(), &["nixos-web".to_string()]);
@@ -747,12 +889,13 @@ mod tests {
 
     #[test]
     fn destroy_without_all_leaves_resources() {
-        let m = MockEc2 {
-            find: Some("i-1".into()),
+        let m = MockEc2::default();
+        let inst = Instance {
+            id: "i-1".into(),
             ..Default::default()
         };
         let mut log = Vec::new();
-        destroy(&m, &settings(), false, &mut log).unwrap();
+        destroy(&m, Some(&inst), &settings(), false, &mut log).unwrap();
         assert!(m.deleted_sg.borrow().is_empty());
         assert!(m.deleted_key.borrow().is_empty());
     }
@@ -767,6 +910,42 @@ mod tests {
         assert!(args.contains(&".#web".to_string()));
         assert!(args.contains(&"ec2-user@1.2.3.4".to_string()));
         assert!(args.windows(2).any(|w| w == ["-i", "/keys/k"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--ssh-option", "LogLevel=ERROR"]));
+        // Unsigned local substitutes must be accepted, or the install spams
+        // "ignoring substitute ... from 'local'" and re-downloads.
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--option", "require-sigs", "false"]));
+    }
+
+    #[test]
+    fn install_runs_nixos_anywhere() {
+        let r = RecRunner::default();
+        install(&r, &settings(), "1.2.3.4").unwrap();
+        let calls = r.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "nix");
+        assert!(calls[0].1.contains(&".#web".to_string()));
+        assert!(calls[0].1.contains(&"ec2-user@1.2.3.4".to_string()));
+    }
+
+    #[test]
+    fn quiet_target_wget_writes_wgetrc() {
+        let r = RecRunner::default();
+        quiet_target_wget(&r, &settings(), "1.2.3.4").unwrap();
+        let calls = r.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "ssh");
+        assert!(calls[0].1.contains(&"ec2-user@1.2.3.4".to_string()));
+        assert!(calls[0].1.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        assert!(calls[0].1.windows(2).any(|w| w == ["-i", "/keys/k"]));
+        // printf must get a literal backslash-n, not a raw newline.
+        assert!(calls[0]
+            .1
+            .iter()
+            .any(|a| a.contains("printf 'verbose = off\\nshowprogress = off\\n'")));
     }
 
     #[test]
@@ -885,6 +1064,25 @@ mod tests {
             ..settings()
         };
         assert!(key_args(&s).is_empty());
+    }
+
+    #[test]
+    fn resolve_host_uses_instance_dns() {
+        let m = MockEc2 {
+            find: Some(Instance {
+                id: "i-1".into(),
+                public_dns: Some("ec2-1.example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(resolve_host(&m, &settings()).unwrap(), "ec2-1.example.com");
+    }
+
+    #[test]
+    fn resolve_host_errors_without_instance() {
+        let m = MockEc2::default();
+        assert!(resolve_host(&m, &settings()).is_err());
     }
 
     #[test]

@@ -51,7 +51,10 @@
     sshKey = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Path to the private SSH key. Defaults to ~/.ssh/<keyName>.";
+      description = ''
+        Path to the private SSH key. Defaults to ~/.ssh/<keyName>. A leading
+        `~/` is expanded to $HOME.
+      '';
     };
 
     keyName = lib.mkOption {

@@ -38,7 +38,8 @@ pub struct RunSpec {
 /// touching AWS.
 pub trait Ec2 {
     fn check_credentials(&self) -> Result<()>;
-    fn find_instance_by_name(&self, name: &str) -> Result<Option<String>>;
+    /// The instance tagged `Name=<name>`, if one exists and isn't terminated.
+    fn find_instance_by_name(&self, name: &str) -> Result<Option<Instance>>;
     fn get_instance(&self, id: &str) -> Result<Instance>;
     fn list_managed(&self, managed_by: &str, project: Option<&str>) -> Result<Vec<Instance>>;
     fn key_pair_exists(&self, name: &str) -> Result<bool>;
@@ -65,6 +66,7 @@ pub trait Ec2 {
 
 pub struct AwsCli {
     pub region: String,
+    pub verbose: bool,
 }
 
 fn v(args: &[&str]) -> Vec<String> {
@@ -72,13 +74,17 @@ fn v(args: &[&str]) -> Vec<String> {
 }
 
 impl AwsCli {
-    pub fn new(region: impl Into<String>) -> Self {
+    pub fn new(region: impl Into<String>, verbose: bool) -> Self {
         Self {
             region: region.into(),
+            verbose,
         }
     }
 
     fn exec(&self, args: &[String]) -> Result<Output> {
+        let mut full = vec!["--region".to_string(), self.region.clone()];
+        full.extend(args.iter().cloned());
+        crate::tools::log_command(self.verbose, "aws", &full);
         Command::new("aws")
             .arg("--region")
             .arg(&self.region)
@@ -215,7 +221,7 @@ impl Ec2 for AwsCli {
             .context("AWS credentials are not usable (run 'aws configure')")
     }
 
-    fn find_instance_by_name(&self, name: &str) -> Result<Option<String>> {
+    fn find_instance_by_name(&self, name: &str) -> Result<Option<Instance>> {
         let j = self.json(&v(&[
             "ec2",
             "describe-instances",
@@ -223,12 +229,12 @@ impl Ec2 for AwsCli {
             &format!("Name=tag:Name,Values={name}"),
             "Name=instance-state-name,Values=pending,running,stopping,stopped",
             "--query",
-            "Reservations[].Instances[].InstanceId",
+            "Reservations[0].Instances[0]",
         ]))?;
-        Ok(j.as_array()
-            .and_then(|a| a.first())
-            .and_then(|x| x.as_str())
-            .map(String::from))
+        if j.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(parse_instance(&j)?))
     }
 
     fn get_instance(&self, id: &str) -> Result<Instance> {

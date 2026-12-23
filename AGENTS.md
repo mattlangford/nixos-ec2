@@ -116,8 +116,8 @@ binary (`--help`, `--version`, unknown command).
 - The NixOS option namespace is `ec2Host`, **not** `ec2`: NixOS reserves `ec2`
   for `amazon-options.nix` (`ec2.hvm`/`efi`/`zfs`), which is in the default
   module list. Don't rename it without checking.
-- A flake that doesn't import `nixosModules.ec2` still works: `flake.ec2_options`
-  returns `{}` and `resolve` falls back to defaults.
+- A flake that doesn't import `nixosModules.ec2` still works: `inspect` uses
+  `c.ec2Host or {}` so `resolve` falls back to defaults.
 - `deploy` evaluates the flake on the target, so `flake.lock` `path:` inputs
   would be unresolvable there. `app::local_flake_inputs` reads `flake.lock`,
   rsyncs each local input to `<remoteDir>/.ec2-inputs/<name>` (with `--mkpath`,
@@ -140,15 +140,47 @@ binary (`--help`, `--version`, unknown command).
   `app::ensure_instance_type` (mock-tested) and the AWS argv in the pure
   `aws::modify_instance_type_args`; the resize is a stop/start, so it changes
   the ephemeral IP (fine for DDNS/ACME, gone with an Elastic IP).
+- The noisy part of an install is nixos-anywhere's kexec download: it runs
+  `wget <url> -O- | tar -xv` on the target, and wget's progress meter
+  interleaves with tar's file list. The primary fix is `app::quiet_target_wget`
+  (called best-effort from `up`/`install` right before `app::install`): it
+  appends `verbose = off` + `showprogress = off` to the target's `~/.wgetrc`,
+  which wget honours, removing the meter without parsing any output. As a
+  fallback for when that ssh pre-step fails, `app::install` calls
+  `Runner::run_install`, which drops `tools::is_progress_spam` lines and, for the
+  phases named by `tools::is_noisy_phase` (kexec and disko — both run generated
+  `set -eux` scripts, and kexec also lists `tar -v` file names), keeps the step
+  banner but mutes the body. Muted lines are buffered and replayed if the run
+  fails, so diagnostics survive. The
+  default `Runner` impl just runs the program so test doubles record normally.
+  `install_args` also passes `--ssh-option LogLevel=ERROR` (the bundled OpenSSH
+  10 logs host-key / post-quantum / pseudo-terminal notices at INFO) and
+  `--option require-sigs false`, because the install consults a local unsigned
+  substitute store — otherwise it spams "ignoring substitute … from 'local'"
+  and re-fetches. nixos-anywhere already copies with `--no-check-sigs`, so this
+  only matches its trust model; content hashes are still verified.
+- `--verbose` (`-v`) prints each external command as `$ <prog> <args…>` via
+  `tools::log_command`/`tools::quote_args`. It is threaded as a `verbose` field
+  into `ProcessRunner`, `LocalTools`, `AwsCli` and `NixFlake` (not a global), so
+  it stays testable. Log to stderr, never stdout (`ec2 host`/`config` print data
+  there). `quote_args` is pure and unit-tested; keep commands copy-pasteable.
 - Instances are matched and reused by their `Name` tag; project scoping for
   `list`/`destroy` is the `Project` tag.
 - `app::key_args` falls back to `settings.key_path` when it exists, so the key
   `provision` just generated is used for the install in the same run. Keep that
   fallback; without it the first `ec2 up` runs nixos-anywhere with no `-i`.
-- `flake::ec2_options` only treats the specific "attribute 'ec2Host' missing"
-  error as "module not imported"; every other eval error propagates. Don't go
-  back to ignoring all failures — a typo in `ec2Host` would silently become
-  defaults.
+- `flake::Flake::inspect` gathers `ec2Host`, `hostPlatform.system` and both
+  firewall port lists in a *single* `nix eval --apply`; `config_names` is the
+  only other eval. Keep it to those two — the old per-attribute methods spawned
+  one `nix` process each. `c.ec2Host or {}` is what keeps a flake without the
+  module working; a real eval error still propagates, so don't widen it to a
+  blanket catch.
+- `Ec2::find_instance_by_name` returns the full `Instance` (its
+  `describe-instances` already has the DNS/state/type), so `resolve_host`,
+  `host`, `status`, `provision` and `destroy` need only one AWS round-trip.
+  Don't reintroduce a follow-up `get_instance(id)` in those paths;
+  `get_instance` stays for `ensure_instance_type` (which needs fresh state
+  after a resize).
 - The live `AwsCli` network layer has no automated tests (needs AWS); its argv
   is covered by the pure builders above.
 - `README.md` is operator-facing; put internals and dev notes here.

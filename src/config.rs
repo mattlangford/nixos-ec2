@@ -136,6 +136,18 @@ pub fn auto_provisioning_type(arch: &str) -> Result<&'static str> {
     }
 }
 
+/// Expand a leading `~` in a user-supplied path. The `ec2Host.sshKey` option is
+/// documented as `~/.ssh/<name>`, which the shell would expand but Nix does not.
+fn expand_tilde(path: &str, home: &Path) -> PathBuf {
+    if path == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
 /// Union, sorted and de-duplicated. Used to add the always-open ports.
 pub fn merge_ports(flake: &[u16], always: &[u16]) -> Vec<u16> {
     let mut v: Vec<u16> = flake.iter().chain(always).copied().collect();
@@ -187,11 +199,13 @@ pub fn resolve(
         }
     };
 
-    let opts = Ec2Options::from_value(&flake.ec2_options(&host)?);
+    // Everything per-host comes back from one `nix eval`.
+    let info = flake.inspect(&host)?;
+    let opts = Ec2Options::from_value(&info.ec2);
 
-    let arch = arch_for_system(&flake.host_system(&host)?.unwrap_or_default())?;
-    let tcp_ports = merge_ports(&flake.tcp_ports(&host)?, &[22]);
-    let udp_ports = merge_ports(&flake.udp_ports(&host)?, &[]);
+    let arch = arch_for_system(info.system.as_deref().unwrap_or_default())?;
+    let tcp_ports = merge_ports(&info.tcp_ports, &[22]);
+    let udp_ports = merge_ports(&info.udp_ports, &[]);
 
     let project = sanitize_project(
         &cli.project
@@ -233,7 +247,7 @@ pub fn resolve(
     let key_path = home.join(".ssh").join(&key_name);
     let ssh_key = opts
         .ssh_key
-        .map(PathBuf::from)
+        .map(|p| expand_tilde(&p, home))
         .or_else(|| key_path.exists().then(|| key_path.clone()));
 
     Ok(Settings {
@@ -381,6 +395,27 @@ mod tests {
         let s = resolve_with(cli, serde_json::json!({})).unwrap();
         assert_eq!(s.instance_type, "t3.micro");
         assert_eq!(s.provisioning_instance_type, "t3.small");
+    }
+
+    #[test]
+    fn expands_tilde_in_ssh_key() {
+        let s = resolve_with(
+            Overrides::default(),
+            serde_json::json!({ "sshKey": "~/.ssh/id_ed25519" }),
+        )
+        .unwrap();
+        assert_eq!(
+            s.ssh_key.as_deref(),
+            Some(Path::new("/home/tester/.ssh/id_ed25519"))
+        );
+
+        // Absolute paths are left untouched.
+        let s = resolve_with(
+            Overrides::default(),
+            serde_json::json!({ "sshKey": "/abs/key" }),
+        )
+        .unwrap();
+        assert_eq!(s.ssh_key.as_deref(), Some(Path::new("/abs/key")));
     }
 
     #[test]

@@ -160,7 +160,11 @@ Runnable starting points live in [`examples/`](./examples): [`minimal/`](./examp
 
 Common flags: `--host-name`, `--address`, `--name`, `--project`, `--region`,
 `--instance-type`, `--provisioning-instance-type`, `--recreate`, `--all`,
-`--ip`, `-y`.
+`--ip`, `-y`, `-v`/`--verbose`.
+
+`--verbose` (`-v`) prints every external command before it runs — `aws`, `nix`,
+`nixos-anywhere`, `ssh`, `rsync`, `ssh-keygen` — shell-quoted so you can copy
+and re-run it. Handy for seeing exactly what `ec2 ssh`/`up`/`deploy` do.
 
 ## `ec2Host` options
 
@@ -189,9 +193,9 @@ architecture.
 
 ## How it works
 
-1. `ec2` evaluates the target flake (`config.ec2Host`, firewall ports and
-   architecture via `nix eval`) to learn the host and its AWS settings. Nothing
-   is hard-coded per project.
+1. `ec2` evaluates the target flake — `config.ec2Host`, the host architecture
+   and the firewall ports, all gathered in a single `nix eval` — to learn the
+   host and its AWS settings. Nothing is hard-coded per project.
 2. `provision` creates the key pair, a security group with exactly those ports
    (plus 22), and the instance — reusing any instance tagged `Name=<name>`. It
    launches at `provisioningInstanceType` (2 GiB by default) so the NixOS
