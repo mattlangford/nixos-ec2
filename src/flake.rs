@@ -86,15 +86,19 @@ fn nix_raw(verbose: bool, ref_: &str, attr: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn json_ports(v: &serde_json::Value) -> Vec<u16> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_u64())
-                .map(|n| n as u16)
-                .collect()
-        })
-        .unwrap_or_default()
+fn json_ports(v: &serde_json::Value) -> Result<Vec<u16>> {
+    let mut out = Vec::new();
+    if let Some(a) = v.as_array() {
+        for x in a {
+            let n = x
+                .as_u64()
+                .with_context(|| format!("firewall port {x} is not an integer"))?;
+            let port = u16::try_from(n)
+                .with_context(|| format!("firewall port {n} is not in 0..=65535"))?;
+            out.push(port);
+        }
+    }
+    Ok(out)
 }
 
 impl Flake for NixFlake {
@@ -142,8 +146,8 @@ impl Flake for NixFlake {
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({})),
             system: v.get("system").and_then(|x| x.as_str()).map(String::from),
-            tcp_ports: json_ports(&v["tcp"]),
-            udp_ports: json_ports(&v["udp"]),
+            tcp_ports: json_ports(&v["tcp"])?,
+            udp_ports: json_ports(&v["udp"])?,
         })
     }
 

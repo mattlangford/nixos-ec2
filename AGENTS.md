@@ -86,7 +86,7 @@ recorded calls instead of touching AWS or Nix.
 
 ## Testing expectations
 
-Add a test for new behaviour. The provisioning tests cover the things that are
+Add a test for new behavior. The provisioning tests cover the things that are
 easy to get wrong:
 
 - reuse an existing instance vs create one;
@@ -175,7 +175,7 @@ binary (`--help`, `--version`, unknown command).
 
 ## Prior art / related tools
 
-The pattern (flake + disko + nixos-anywhere) is standard. Mature neighbours:
+The pattern (flake + disko + nixos-anywhere) is standard. Mature neighbors:
 
 | Concern | Tool |
 | --- | --- |

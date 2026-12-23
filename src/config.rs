@@ -1,4 +1,4 @@
-use crate::error::{bail, Result};
+use crate::error::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 use crate::flake::Flake;
@@ -35,23 +35,32 @@ pub struct Ec2Options {
 }
 
 impl Ec2Options {
-    pub fn from_value(v: &serde_json::Value) -> Self {
+    pub fn from_value(v: &serde_json::Value) -> Result<Self> {
         let string = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
-        Ec2Options {
+        let disk_size_gb = match v.get("diskSizeGB") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(x) => {
+                let n = x
+                    .as_u64()
+                    .with_context(|| format!("diskSizeGB {x} is not an integer"))?;
+                Some(
+                    u32::try_from(n)
+                        .with_context(|| format!("diskSizeGB {n} is out of range"))?,
+                )
+            }
+        };
+        Ok(Ec2Options {
             project: string("project"),
             name: string("name"),
             region: string("region"),
             instance_type: string("instanceType"),
             provisioning_instance_type: string("provisioningInstanceType"),
-            disk_size_gb: v
-                .get("diskSizeGB")
-                .and_then(|x| x.as_u64())
-                .map(|n| n as u32),
+            disk_size_gb,
             ssh_key: string("sshKey"),
             key_name: string("keyName"),
             target_user: string("targetUser"),
             allow_cidr: string("allowCidr"),
-        }
+        })
     }
 }
 
@@ -201,7 +210,7 @@ pub fn resolve(
 
     // Everything per-host comes back from one `nix eval`.
     let info = flake.inspect(&host)?;
-    let opts = Ec2Options::from_value(&info.ec2);
+    let opts = Ec2Options::from_value(&info.ec2)?;
 
     let arch = arch_for_system(info.system.as_deref().unwrap_or_default())?;
     let tcp_ports = merge_ports(&info.tcp_ports, &[22]);
@@ -455,7 +464,8 @@ mod tests {
             "diskSizeGB": 20,
             "sshKey": "/keys/k",
             "targetUser": "ubuntu"
-        }));
+        }))
+        .unwrap();
         assert_eq!(opts.project.as_deref(), Some("rsvp"));
         assert_eq!(opts.instance_type.as_deref(), Some("t3.small"));
         assert_eq!(opts.provisioning_instance_type.as_deref(), None);
@@ -466,10 +476,16 @@ mod tests {
 
         let with_provisioning = Ec2Options::from_value(&serde_json::json!({
             "provisioningInstanceType": "t4g.small"
-        }));
+        }))
+        .unwrap();
         assert_eq!(
             with_provisioning.provisioning_instance_type.as_deref(),
             Some("t4g.small")
         );
+    }
+
+    #[test]
+    fn rejects_out_of_range_disk_size() {
+        assert!(Ec2Options::from_value(&serde_json::json!({ "diskSizeGB": 5_000_000_000u64 })).is_err());
     }
 }

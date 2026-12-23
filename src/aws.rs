@@ -215,6 +215,27 @@ pub fn authorize_ingress_args(sg: &str, proto: &str, port: u16, cidr: &str) -> V
     args
 }
 
+/// Pick the single instance matching a Name tag. Refuses to guess when several
+/// match: a same-named box in another project/account would be dangerous to
+/// reuse or terminate.
+pub fn select_instance(instances: &[serde_json::Value]) -> Result<Option<Instance>> {
+    match instances {
+        [] => Ok(None),
+        [one] => Ok(Some(parse_instance(one)?)),
+        many => {
+            let ids: Vec<&str> = many
+                .iter()
+                .filter_map(|i| i["InstanceId"].as_str())
+                .collect();
+            bail!(
+                "{} instances match the Name tag: {}; refusing to guess (retag them)",
+                many.len(),
+                ids.join(", ")
+            )
+        }
+    }
+}
+
 impl Ec2 for AwsCli {
     fn check_credentials(&self) -> Result<()> {
         self.check(&v(&["sts", "get-caller-identity"]))
@@ -229,12 +250,9 @@ impl Ec2 for AwsCli {
             &format!("Name=tag:Name,Values={name}"),
             "Name=instance-state-name,Values=pending,running,stopping,stopped",
             "--query",
-            "Reservations[0].Instances[0]",
+            "Reservations[].Instances[]",
         ]))?;
-        if j.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(parse_instance(&j)?))
+        select_instance(j.as_array().map(Vec::as_slice).unwrap_or(&[]))
     }
 
     fn get_instance(&self, id: &str) -> Result<Instance> {
@@ -528,6 +546,18 @@ mod tests {
         assert!(args.contains(
             &"IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=10.0.0.0/8}]".to_string()
         ));
+    }
+
+    #[test]
+    fn refuses_ambiguous_instances() {
+        let none = serde_json::json!([]);
+        assert!(select_instance(none.as_array().unwrap()).unwrap().is_none());
+
+        let one = serde_json::json!([{ "InstanceId": "i-1", "State": { "Name": "running" } }]);
+        assert_eq!(select_instance(one.as_array().unwrap()).unwrap().unwrap().id, "i-1");
+
+        let two = serde_json::json!([{ "InstanceId": "i-1" }, { "InstanceId": "i-2" }]);
+        assert!(select_instance(two.as_array().unwrap()).is_err());
     }
 
     #[test]

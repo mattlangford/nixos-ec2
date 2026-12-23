@@ -248,6 +248,12 @@ pub fn local_flake_inputs(cwd: &Path) -> Result<Vec<(String, PathBuf)>> {
                 let locked = &nodes[key]["locked"];
                 if locked["type"] == "path" {
                     if let Some(p) = locked["path"].as_str() {
+                        if !name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                        {
+                            bail!("flake input name '{name}' is unsafe for a remote path");
+                        }
                         let path = if Path::new(p).is_absolute() {
                             PathBuf::from(p)
                         } else {
@@ -271,6 +277,11 @@ pub fn ssh_program() -> String {
 /// `-i <key>` when we have a usable key. `s.ssh_key` is set when one already
 /// existed at resolve time; if `provision` just generated it in this run, fall
 /// back to the default location so the install still gets `-i`.
+/// Quote a string for POSIX `sh`, safe to embed in a remote command string.
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 pub fn key_args(s: &Settings) -> Vec<String> {
     let key = s
         .ssh_key
@@ -377,13 +388,14 @@ pub fn rsync_input_args(s: &Settings, host: &str, src: &Path, dest: &str) -> Vec
 pub fn rebuild_args(s: &Settings, host: &str, overrides: &[(String, String)]) -> Vec<String> {
     let mut a = key_args(s);
     a.push(format!("root@{host}"));
-    let mut cmd = format!(
-        "nixos-rebuild switch --flake '{}#{}'",
-        s.remote_dir(),
-        s.host
-    );
+    let flake = format!("{}#{}", s.remote_dir(), s.host);
+    let mut cmd = format!("nixos-rebuild switch --flake {}", sh_quote(&flake));
     for (name, path) in overrides {
-        cmd.push_str(&format!(" --override-input {name} path:{path}"));
+        cmd.push_str(&format!(
+            " --override-input {} {}",
+            sh_quote(name),
+            sh_quote(&format!("path:{path}"))
+        ));
     }
     a.push(cmd);
     a
@@ -425,11 +437,10 @@ pub fn quiet_target_wget(runner: &dyn Runner, s: &Settings, host: &str) -> Resul
 
 pub fn deploy(runner: &dyn Runner, s: &Settings, host: &str, cwd: &Path) -> Result<()> {
     let remote_dir = s.remote_dir();
-    runner.run("rsync", &rsync_args(s, host, cwd))?;
 
-    // The remote evaluates the flake itself, so a `path:` input pointing at the
-    // dev machine is unresolvable there. Sync each one and override it.
-    let mut overrides = Vec::new();
+    // Preflight: resolve local inputs before touching the remote tree, so a bad
+    // lock or missing path can't leave the target half-synced.
+    let mut inputs = Vec::new();
     for (name, path) in local_flake_inputs(cwd)? {
         if !path.exists() {
             bail!(
@@ -437,6 +448,15 @@ pub fn deploy(runner: &dyn Runner, s: &Settings, host: &str, cwd: &Path) -> Resu
                 path.display()
             );
         }
+        inputs.push((name, path));
+    }
+
+    runner.run("rsync", &rsync_args(s, host, cwd))?;
+
+    // The remote evaluates the flake itself, so a `path:` input pointing at the
+    // dev machine is unresolvable there. Sync each one and override it.
+    let mut overrides = Vec::new();
+    for (name, path) in inputs {
         let dest = format!("{remote_dir}/.ec2-inputs/{name}");
         runner.run("rsync", &rsync_input_args(s, host, &path, &dest))?;
         overrides.push((name, dest));
@@ -1026,7 +1046,57 @@ mod tests {
         assert!(calls[2]
             .1
             .iter()
-            .any(|a| a.contains("--override-input ec2 path:/root/proj/.ec2-inputs/ec2")));
+            .any(|a| a.contains("--override-input 'ec2' 'path:/root/proj/.ec2-inputs/ec2'")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sh_quote_is_shell_safe() {
+        assert_eq!(sh_quote("plain"), "'plain'");
+        assert_eq!(sh_quote("a b"), "'a b'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        assert_eq!(sh_quote("$(rm -rf /)"), "'$(rm -rf /)'");
+    }
+
+    #[test]
+    fn rejects_unsafe_local_input_names() {
+        let dir = std::env::temp_dir().join(format!("ec2-badname-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("flake.lock"),
+            r#"{
+              "nodes": {
+                "root": { "inputs": { "../evil": "x" } },
+                "x": { "locked": { "type": "path", "path": "." } }
+              },
+              "root": "root",
+              "version": 7
+            }"#,
+        )
+        .unwrap();
+        assert!(local_flake_inputs(&dir).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn deploy_preflights_local_inputs_before_any_rsync() {
+        let dir = std::env::temp_dir().join(format!("ec2-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("flake.lock"),
+            r#"{
+              "nodes": {
+                "root": { "inputs": { "ec2": "ec2" } },
+                "ec2": { "locked": { "type": "path", "path": "nope" } }
+              },
+              "root": "root",
+              "version": 7
+            }"#,
+        )
+        .unwrap();
+        let r = RecRunner::default();
+        assert!(deploy(&r, &settings(), "host", &dir).is_err());
+        assert!(r.calls.borrow().is_empty(), "no rsync before preflight");
         std::fs::remove_dir_all(&dir).ok();
     }
 

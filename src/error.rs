@@ -52,6 +52,12 @@ impl From<std::num::ParseIntError> for Error {
     }
 }
 
+impl From<std::num::TryFromIntError> for Error {
+    fn from(e: std::num::TryFromIntError) -> Self {
+        Error(e.to_string())
+    }
+}
+
 /// Add context to a `Result` or `Option`, like `anyhow::Context`.
 pub trait Context<T> {
     fn context<C: fmt::Display>(self, context: C) -> Result<T>;

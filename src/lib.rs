@@ -85,24 +85,29 @@ pub fn run(cli: Cli) -> Result<()> {
 
     match &cli.command {
         Command::Up => {
+            if s.address.is_some() {
+                bail!(
+                    "'up --address' would still create/recreate EC2 resources; \
+                     use 'install --address' to install onto an existing host"
+                );
+            }
+            // Confirm before any mutation: `up` always wipes the disk, and may
+            // terminate/recreate the instance first.
+            let what = if cli.recreate {
+                "terminate any existing instance, create a new one, and WIPE its disk"
+            } else {
+                "create the instance if missing and WIPE its disk"
+            };
+            confirm_destructive(cli.yes, &format!("About to {what} for '{}'", s.name))?;
             let id = app::provision(&ec2, &local, &s, cli.recreate, &mut log)?;
             // Install on a box with enough RAM for kexec + the remote build,
-            // then shrink to the runtime type. `--address` hosts are skipped:
-            // the caller owns them.
-            if s.address.is_none() {
-                app::ensure_instance_type(&ec2, &id, &s.provisioning_instance_type, &mut log)?;
-            }
+            // then shrink to the runtime type.
+            app::ensure_instance_type(&ec2, &id, &s.provisioning_instance_type, &mut log)?;
             let host = app::resolve_host(&ec2, &s)?;
-            confirm_destructive(
-                cli.yes,
-                &format!("About to WIPE the disk on {}@{host}", s.target_user),
-            )?;
             // Best effort: quiet the pre-install wget's progress meter.
             let _ = app::quiet_target_wget(&runner, &s, &host);
             app::install(&runner, &s, &host)?;
-            if s.address.is_none() {
-                app::ensure_instance_type(&ec2, &id, &s.instance_type, &mut log)?;
-            }
+            app::ensure_instance_type(&ec2, &id, &s.instance_type, &mut log)?;
         }
         Command::Provision => {
             // Deliberately leaves the box at the provisioning type, so a
@@ -110,6 +115,12 @@ pub fn run(cli: Cli) -> Result<()> {
             app::provision(&ec2, &local, &s, cli.recreate, &mut log)?;
         }
         Command::Install => {
+            // Confirm before resizing (which stops/starts the box) or wiping.
+            let host = app::resolve_host(&ec2, &s)?;
+            confirm_destructive(
+                cli.yes,
+                &format!("About to WIPE the disk on {}@{host}", s.target_user),
+            )?;
             let id = if s.address.is_none() {
                 Some(
                     ec2.find_instance_by_name(&s.name)?
@@ -122,11 +133,6 @@ pub fn run(cli: Cli) -> Result<()> {
             if let Some(id) = &id {
                 app::ensure_instance_type(&ec2, id, &s.provisioning_instance_type, &mut log)?;
             }
-            let host = app::resolve_host(&ec2, &s)?;
-            confirm_destructive(
-                cli.yes,
-                &format!("About to WIPE the disk on {}@{host}", s.target_user),
-            )?;
             // Best effort: quiet the pre-install wget's progress meter.
             let _ = app::quiet_target_wget(&runner, &s, &host);
             app::install(&runner, &s, &host)?;
