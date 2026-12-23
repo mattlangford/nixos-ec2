@@ -54,7 +54,7 @@ nix run ../..#ec2 -- check      # evaluate the system configuration
 ```sh
 aws configure                    # credentials
 cd examples/rsvp
-nix run ../..#ec2 -- up          # create EC2 + install NixOS (wipes the disk)
+nix run ../..#ec2 -- provision          # create EC2 + install NixOS (wipes the disk)
 nix run ../..#ec2 -- host        # print the public hostname
 nix run ../..#ec2 -- destroy -y  # tear it down
 ```
@@ -62,7 +62,7 @@ nix run ../..#ec2 -- destroy -y  # tear it down
 Or, in a real project, reference the tool by URL instead of a local path:
 
 ```sh
-nix run github:mattlangford/nixos-ec2#ec2 -- up
+nix run github:mattlangford/nixos-ec2#ec2 -- provision
 ```
 
 and import the module / add it to the devShell (see the main

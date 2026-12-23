@@ -124,7 +124,7 @@ binary (`--help`, `--version`, unknown command).
   `--override-input <name> path:…` to the remote rebuild. The tree sync excludes
   `.ec2-inputs` so its `--delete` doesn't wipe it. Keep all of that in sync.
 - `deploy` rsyncs the whole working tree, including `hardware-configuration.nix`
-  (which `ec2 up` regenerated locally for the real disk). Don't run `deploy` from
+  (which `ec2 provision` regenerated locally for the real disk). Don't run `deploy` from
   a fresh clone before the first install — you'd push the stub.
 - TCP port 22 is always opened, even if the flake doesn't list it.
 - A tiny `instanceType` (e.g. `t3.micro`) cannot load the ~430 MiB NixOS
@@ -133,9 +133,9 @@ binary (`--help`, `--version`, unknown command).
   install. The provisioning type **must share the runtime type's
   architecture** — `modify-instance-attribute` cannot cross `t3` ↔ `t4g`; auto
   guarantees a match, a hand-set mismatch fails at AWS.
-- `provision` deliberately leaves the box at the provisioning type so a later
-  `install` need not resize back up. `up` and `install` both end with
-  `app::ensure_instance_type(instanceType)`. Keep the resize logic in
+- `provision` runs the whole flow: ensure the instance, resize to
+  `provisioningInstanceType`, install, then resize to `instanceType`. Keep the
+  resize logic in
   `app::ensure_instance_type` (mock-tested) and the AWS argv in the pure
   `aws::modify_instance_type_args`; the resize is a stop/start, so it changes
   the ephemeral IP (fine for DDNS/ACME, gone with an Elastic IP).
@@ -158,7 +158,7 @@ binary (`--help`, `--version`, unknown command).
   `list`/`destroy` is the `Project` tag.
 - `app::key_args` falls back to `settings.key_path` when it exists, so the key
   `provision` just generated is used for the install in the same run. Keep that
-  fallback; without it the first `ec2 up` runs nixos-anywhere with no `-i`.
+  fallback; without it the first `ec2 provision` runs nixos-anywhere with no `-i`.
 - `flake::Flake::inspect` gathers `ec2Host`, `hostPlatform.system` and both
   firewall port lists in a *single* `nix eval --apply`; `config_names` is the
   only other eval. Keep it to those two. `c.ec2Host or {}` is what keeps a flake
@@ -166,7 +166,7 @@ binary (`--help`, `--version`, unknown command).
   it to a blanket catch.
 - `Ec2::find_instance_by_name` returns the full `Instance` (its
   `describe-instances` already has the DNS/state/type), so `resolve_host`,
-  `host`, `status`, `provision` and `destroy` need only one AWS round-trip.
+  `host`, `status`, and `destroy` need only one AWS round-trip.
   `get_instance` is only for `ensure_instance_type`, which needs fresh state
   after a resize.
 - The live `AwsCli` network layer has no automated tests (needs AWS); its argv

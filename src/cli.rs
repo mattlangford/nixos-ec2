@@ -13,7 +13,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     pub host_name: Option<String>,
 
-    /// Use HOST for ssh/install/deploy instead of looking it up in AWS.
+    /// Use HOST for ssh/deploy instead of looking it up in AWS.
     #[arg(long, global = true, value_name = "HOST")]
     pub address: Option<String>,
 
@@ -53,11 +53,7 @@ pub struct Cli {
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Create the instance if missing, then install NixOS (wipes the disk).
-    Up,
-    /// Create the instance if missing; do not install.
     Provision,
-    /// Run nixos-anywhere against the instance (wipes the disk).
-    Install,
     /// rsync the working tree to the box and nixos-rebuild switch.
     Deploy,
     /// Evaluate the flake's system locally.
@@ -109,11 +105,11 @@ mod tests {
 
     #[test]
     fn parses_global_flags_before_and_after_subcommand() {
-        let a = parse(&["ec2", "--region", "us-west-2", "up"]);
-        assert_eq!(a.command, Command::Up);
+        let a = parse(&["ec2", "--region", "us-west-2", "provision"]);
+        assert_eq!(a.command, Command::Provision);
         assert_eq!(a.region.as_deref(), Some("us-west-2"));
 
-        let b = parse(&["ec2", "up", "--region=us-west-2"]);
+        let b = parse(&["ec2", "provision", "--region=us-west-2"]);
         assert_eq!(b.region.as_deref(), Some("us-west-2"));
     }
 
@@ -132,19 +128,19 @@ mod tests {
 
     #[test]
     fn parses_instance_type() {
-        let c = parse(&["ec2", "up", "--instance-type", "t3.micro"]);
+        let c = parse(&["ec2", "provision", "--instance-type", "t3.micro"]);
         assert_eq!(c.instance_type.as_deref(), Some("t3.micro"));
     }
 
     #[test]
     fn parses_provisioning_instance_type() {
-        let before = parse(&["ec2", "--provisioning-instance-type", "t3.small", "up"]);
+        let before = parse(&["ec2", "--provisioning-instance-type", "t3.small", "provision"]);
         assert_eq!(
             before.provisioning_instance_type.as_deref(),
             Some("t3.small")
         );
 
-        let after = parse(&["ec2", "up", "--provisioning-instance-type=t3.medium"]);
+        let after = parse(&["ec2", "provision", "--provisioning-instance-type=t3.medium"]);
         assert_eq!(
             after.provisioning_instance_type.as_deref(),
             Some("t3.medium")
@@ -153,9 +149,14 @@ mod tests {
 
     #[test]
     fn parses_verbose() {
-        assert!(parse(&["ec2", "up", "--verbose"]).verbose);
+        assert!(parse(&["ec2", "provision", "--verbose"]).verbose);
         assert!(parse(&["ec2", "-v", "ssh"]).verbose);
-        assert!(!parse(&["ec2", "up"]).verbose);
+        assert!(!parse(&["ec2", "provision"]).verbose);
+    }
+
+    #[test]
+    fn parses_provision() {
+        assert_eq!(parse(&["ec2", "provision"]).command, Command::Provision);
     }
 
     #[test]
@@ -165,11 +166,11 @@ mod tests {
 
     #[test]
     fn rejects_flag_for_wrong_command() {
-        assert!(Cli::try_parse_from(["ec2", "up", "--all"]).is_err());
+        assert!(Cli::try_parse_from(["ec2", "provision", "--all"]).is_err());
     }
 
     #[test]
     fn missing_value_is_an_error() {
-        assert!(Cli::try_parse_from(["ec2", "up", "--region"]).is_err());
+        assert!(Cli::try_parse_from(["ec2", "provision", "--region"]).is_err());
     }
 }

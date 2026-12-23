@@ -84,11 +84,11 @@ pub fn run(cli: Cli) -> Result<()> {
     ec2.check_credentials()?;
 
     match &cli.command {
-        Command::Up => {
+        Command::Provision => {
             if s.address.is_some() {
                 bail!(
                     "'up --address' would still create/recreate EC2 resources; \
-                     use 'install --address' to install onto an existing host"
+                     drop --address and let the tool find the instance"
                 );
             }
             // Confirm before any mutation: `up` always wipes the disk, and may
@@ -108,37 +108,6 @@ pub fn run(cli: Cli) -> Result<()> {
             let _ = app::quiet_target_wget(&runner, &s, &host);
             app::install(&runner, &s, &host)?;
             app::ensure_instance_type(&ec2, &id, &s.instance_type, &mut log)?;
-        }
-        Command::Provision => {
-            // Deliberately leaves the box at the provisioning type, so a
-            // following `install` does not have to resize up first.
-            app::provision(&ec2, &local, &s, cli.recreate, &mut log)?;
-        }
-        Command::Install => {
-            // Confirm before resizing (which stops/starts the box) or wiping.
-            let host = app::resolve_host(&ec2, &s)?;
-            confirm_destructive(
-                cli.yes,
-                &format!("About to WIPE the disk on {}@{host}", s.target_user),
-            )?;
-            let id = if s.address.is_none() {
-                Some(
-                    ec2.find_instance_by_name(&s.name)?
-                        .map(|i| i.id)
-                        .context("no instance; run 'ec2 up' first")?,
-                )
-            } else {
-                None
-            };
-            if let Some(id) = &id {
-                app::ensure_instance_type(&ec2, id, &s.provisioning_instance_type, &mut log)?;
-            }
-            // Best effort: quiet the pre-install wget's progress meter.
-            let _ = app::quiet_target_wget(&runner, &s, &host);
-            app::install(&runner, &s, &host)?;
-            if let Some(id) = &id {
-                app::ensure_instance_type(&ec2, id, &s.instance_type, &mut log)?;
-            }
         }
         Command::Deploy => {
             let host = app::resolve_host(&ec2, &s)?;
