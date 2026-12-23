@@ -141,9 +141,13 @@ binary (`--help`, `--version`, unknown command).
   -O- | tar -xv`, and the two streams interleave. `app::quiet_target_wget`
   (best-effort, before `app::install`) appends `verbose = off` +
   `showprogress = off` to the target's `~/.wgetrc`; as a fallback,
-  `Runner::run_install` drops `tools::is_progress_spam` lines and mutes the
-  bodies of the phases named by `tools::is_noisy_phase` (keeping the banner,
-  and replaying muted lines if the run fails). `install_args` also passes
+  `Runner::run_install` pipes **both** streams. On stdout it drops
+  `tools::is_installer_spam` (wget progress + `ssh-copy-id` chatter + `nix
+  copy` progress) and mutes
+  the bodies of the phases named by `tools::is_noisy_phase` (keeping the banner,
+  replaying muted lines if the run fails). On stderr (drained on a thread) it
+  drops only `is_installer_spam` lines, so build logs and errors still show.
+  `install_args` also passes
   `--ssh-option LogLevel=ERROR` and `--option require-sigs false`
   (nixos-anywhere already copies with `--no-check-sigs`). The default `Runner`
   just runs the program so test doubles record normally.

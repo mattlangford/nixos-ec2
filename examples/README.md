@@ -26,15 +26,7 @@ Each one is:
 `config.ec2Host`.
 
 The examples reference this repo with a `path:../..` input; a real project would
-use `github:<you>/nixos-ec2`.
-
-## A note on tiny instances
-
-`minimal/` sets `instanceType = "t3.micro"`, which is too small to load the
-NixOS installer's initrd on its own. `ec2` provisions at `t3.small` (2 GiB) for
-the install and then resizes the running box down to `t3.micro`, so the example
-installs fine and still runs cheap. Override the install size with
-`ec2Host.provisioningInstanceType` or `--provisioning-instance-type` if needed.
+use `github:mattlangford/nixos-ec2`.
 
 ## Try one (no AWS account needed)
 
@@ -54,7 +46,7 @@ nix run ../..#ec2 -- check      # evaluate the system configuration
 ```sh
 aws configure                    # credentials
 cd examples/rsvp
-nix run ../..#ec2 -- provision          # create EC2 + install NixOS (wipes the disk)
+nix run ../..#ec2 -- provision   # create EC2 + install NixOS (wipes the disk)
 nix run ../..#ec2 -- host        # print the public hostname
 nix run ../..#ec2 -- destroy -y  # tear it down
 ```

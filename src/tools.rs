@@ -136,6 +136,28 @@ pub fn is_progress_spam(line: &str) -> bool {
     byte_counter || (t.contains("...") && t.contains('%'))
 }
 
+/// `ssh-copy-id`'s chatter when nixos-anywhere installs its temporary key.
+pub fn is_ssh_copy_id_spam(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("ssh-copy-id:")
+        || t.starts_with("/usr/bin/ssh-copy-id:")
+        || t.starts_with("(if you think this is a mistake")
+}
+
+/// nix's `nix copy` progress, e.g. `[123/1213 copied (4.4 MiB)]`. nix redraws it
+/// with `\r`, so a captured line can hold several updates.
+pub fn is_copy_spam(line: &str) -> bool {
+    line.split('\r').any(|seg| {
+        let s = seg.trim();
+        s.starts_with('[') && s.contains("copied (")
+    })
+}
+
+/// Anything low-signal enough to drop from the installer's output.
+pub fn is_installer_spam(line: &str) -> bool {
+    is_progress_spam(line) || is_ssh_copy_id_spam(line) || is_copy_spam(line)
+}
+
 /// nixos-anywhere prints one `### <step> ###` banner per phase (`step()` in its
 /// script); we use them as stable phase markers.
 fn is_step_banner(line: &str) -> bool {
@@ -178,25 +200,44 @@ impl Runner for ProcessRunner {
         log_command(self.verbose, program, args);
         let mut child = Command::new(program)
             .args(args)
-            // stderr stays inherited so real errors and build logs still show;
-            // only stdout is filtered.
+            // Both streams are filtered: the installer's low-signal noise lands
+            // on stdout, but ssh-copy-id's chatter is on stderr. Real errors and
+            // build logs still get through (they are not matched by the filter).
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("failed to run '{program}' (is it on PATH?)"))?;
         let stdout = child
             .stdout
             .take()
             .context("child stdout was not captured")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("child stderr was not captured")?;
+
+        // Drain stderr on its own thread so neither pipe can fill and deadlock.
+        let stderr_filter = std::thread::spawn(move || -> Result<()> {
+            let mut err = std::io::stderr().lock();
+            for line in BufReader::new(stderr).lines() {
+                let line = line?;
+                if !is_installer_spam(&line) {
+                    writeln!(err, "{line}")?;
+                }
+            }
+            Ok(())
+        });
+
         let mut out = std::io::stdout().lock();
 
-        // Drop wget's progress meter, and for the noisy phases keep the step
+        // Drop the progress meter, and for the noisy phases keep the step
         // banner but mute the body. The muted body is buffered and replayed if
         // the run fails, so a real error is never hidden.
         let mut mute_body = false;
         let mut muted: Vec<String> = Vec::new();
         for line in BufReader::new(stdout).lines() {
             let line = line?;
-            if is_progress_spam(&line) {
+            if is_installer_spam(&line) {
                 continue;
             }
             if is_step_banner(&line) {
@@ -214,6 +255,10 @@ impl Runner for ProcessRunner {
         let status = child
             .wait()
             .with_context(|| format!("waiting for '{program}'"))?;
+        // Propagate a panic in the stderr thread rather than ignoring it.
+        stderr_filter
+            .join()
+            .map_err(|_| crate::error::Error::msg("stderr filter thread panicked"))??;
         if !status.success() {
             for line in &muted {
                 writeln!(out, "{line}")?;
@@ -262,6 +307,31 @@ mod tests {
             "",
         ] {
             assert!(!is_progress_spam(line), "should keep: {line}");
+        }
+    }
+
+    #[test]
+    fn drops_copy_progress() {
+        for line in [
+            "[1/1212/1213 copied (4.4 MiB)] copying 1213 paths is okay",
+            "[0/1213 copied (0.0 MiB)]",
+            "stuff\r[500/1213 copied (12.3 MiB)]",
+        ] {
+            assert!(is_installer_spam(line), "should drop: {line}");
+        }
+        // Per-path lines are not progress and stay.
+        assert!(!is_installer_spam("copying path '/nix/store/x' to 'ssh://target'"));
+    }
+
+    #[test]
+    fn drops_ssh_copy_id_chatter() {
+        for line in [
+            "/usr/bin/ssh-copy-id: INFO: Source of key(s) to be installed: \"/tmp/tmp.X/nixos-anywhere.pub\"",
+            "/usr/bin/ssh-copy-id: INFO: attempting to log in with the new key(s), to filter out any that are already installed",
+            "/usr/bin/ssh-copy-id: WARNING: All keys were skipped because they already exist on the remote system.",
+            "                (if you think this is a mistake, you may want to use -f option)",
+        ] {
+            assert!(is_installer_spam(line), "should drop: {line}");
         }
     }
 

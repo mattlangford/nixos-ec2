@@ -66,7 +66,17 @@
     };
   };
 
+  # Let's Encrypt: retry a failed renewal sooner (the default is 15min). On a
+  # fresh instance the first run often fails before DNS/DDNS has propagated, so
+  # a short retry gets the cert issued sooner. Don't go below ~5min or you'll
+  # hit the 5-failed-validations-per-hour limit.
+  security.acme.defaults.renewIntervalFailed = "5min";
+
   networking.firewall.allowedTCPPorts = [ 22 80 443 ];
+
+  # Install terminfo for every terminal (kitty, alacritty, foot, …) so ssh
+  # works from whatever the client is using.
+  environment.enableAllTerminfo = true;
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
   system.stateVersion = "26.11";

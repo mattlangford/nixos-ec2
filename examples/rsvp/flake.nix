@@ -7,7 +7,7 @@
       url = "github:nix-community/disko";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # In a real project this would be github:<you>/nixos-ec2.
+    # In a real project: github:mattlangford/nixos-ec2 (the examples use the local checkout).
     ec2.url = "path:../..";
   };
 
